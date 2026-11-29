@@ -86,7 +86,7 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     return [[ZXConfig dataDir] stringByAppendingPathComponent:@"rules.json"];
 }
 
-#define ZX_RULES_VERSION_MARK @"// zx-rules-version: 10"
+#define ZX_RULES_VERSION_MARK @"// zx-rules-version: 12"
 
 + (NSString *)defaultRulesJSON
 {
@@ -324,6 +324,21 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     @"    \"action\": \"log\"\n"
     @"  },\n"
     @"  {\n"
+    @"    \"id\": \"trace_sticker_select\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"CommFeatureBusiness.StickersBottomSheetViewModelObjCBridge\",\n"
+    @"    \"selector\": \"didSelectStickerWithCode:\",\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
+    @"    \"id\": \"trace_sticker_entity\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"BMChatEntityGenerator\",\n"
+    @"    \"selector\": \"stickerChatEntityWith:isGroupEntity:sourceSend:\",\n"
+    @"    \"classMethod\": true,\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
     @"    \"id\": \"e2ee_enable_all\",\n"
     @"    \"enabled\": true,\n"
     @"    \"class\": \"E2EEChatFlowManager\",\n"
@@ -405,7 +420,7 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     @"    \"configKey\": \"enable_e2ee\"\n"
     @"  }\n"
     @"]\n"
-    @"// zx-rules-version: 11\n";
+    @"// zx-rules-version: 12\n";
 }
 
 + (void)ensureRulesFile

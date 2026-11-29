@@ -226,12 +226,12 @@ static void ZXUpdateCell(UIView *cell)
 {
     ZXStoreInit();
     if (![ZXConfig boolForKey:ZXK_RECALL_NOTE]) { ZXRemoveLabel(cell); return; }
-    if (!ZXIsAppClass([cell class])) return;
 
     NSUInteger count;
     @synchronized (gLock) { count = gIds.count; }
     // Nothing marked yet -> zero work per cell. Non-chat cells are skipped by name.
-    if (count == 0 || !ZXCellNameRelevant(NSStringFromClass([cell class]))) {
+    if (count == 0 || !ZXCellNameRelevant(NSStringFromClass([cell class])) ||
+        !ZXIsAppClass([cell class])) {
         ZXRemoveLabel(cell);
         return;
     }
@@ -308,15 +308,18 @@ static void ZXDumpView(UIView *v, int depth, NSMutableString *out, int *lines, N
 + (void)install
 {
     ZXStoreInit();
-    for (Class base in @[[UITableViewCell class], [UICollectionViewCell class]]) {
-        Method m = class_getInstanceMethod(base, @selector(layoutSubviews));
-        if (!m) continue;
-        IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
-            ((void (*)(id, SEL))orig)(self_, @selector(layoutSubviews));
+    // UITableViewCell/UICollectionViewCell do not implement layoutSubviews themselves —
+    // class_getInstanceMethod resolves up to UIView's, so this swizzles every UIView's
+    // layout. Keep it to a single swizzle and reject non-cells before doing any work.
+    Method m = class_getInstanceMethod([UIView class], @selector(layoutSubviews));
+    if (!m) { ZXLog(@"recall marker: layoutSubviews not found"); return; }
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(UIView *self_) {
+        ((void (*)(id, SEL))orig)(self_, @selector(layoutSubviews));
+        if ([self_ isKindOfClass:[UITableViewCell class]] ||
+            [self_ isKindOfClass:[UICollectionViewCell class]])
             @try { ZXUpdateCell(self_); } @catch (NSException *e) {}
-        }));
-    }
+    }));
     ZXLog(@"recall marker installed (%lu ids)", (unsigned long)gIds.count);
 }
 
