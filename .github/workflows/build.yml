@@ -8,7 +8,7 @@ jobs:
     runs-on: macos-15
     strategy:
       matrix:
-        scheme: [ rootful, rootless ]
+        scheme: [ rootful, rootless, roothide ]
     steps:
       - uses: actions/checkout@v4
       - uses: Randomblock1/theos-action@v1
@@ -16,7 +16,7 @@ jobs:
         if: matrix.scheme == 'rootful'
         run: make package FINALPACKAGE=1
       - name: Build rootless
-        if: matrix.scheme == 'rootless'
+        if: matrix.scheme == 'rootless' || matrix.scheme == 'roothide'
         run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
       - uses: actions/upload-artifact@v4
         with:
