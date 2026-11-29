@@ -31,9 +31,15 @@ static BOOL ZXContainsAny(NSString *s, NSArray<NSString *> *needles)
 - (void)stopLoading {}
 @end
 
+static BOOL ZXAnyBlockEnabled(void)
+{
+    return [ZXConfig boolForKey:ZXK_BLOCK_ADS] || [ZXConfig boolForKey:ZXK_BLOCK_QOS] ||
+           [ZXConfig boolForKey:ZXK_DISABLE_TRACKING] || [ZXConfig boolForKey:ZXK_DISABLE_FIREBASE];
+}
+
 static void ZXAddProtocol(NSURLSessionConfiguration *cfg)
 {
-    if (!cfg) return;
+    if (!cfg || !ZXAnyBlockEnabled()) return;
     NSMutableArray *list = [(cfg.protocolClasses ?: @[]) mutableCopy];
     if ([list containsObject:[ZXBlockProtocol class]]) return;
     [list insertObject:[ZXBlockProtocol class] atIndex:0];
@@ -69,6 +75,13 @@ static void ZXWrapConfigFactory(SEL s)
 
 + (void)install
 {
+    // Only touch NSURLSession at all when a network-blocking toggle is on.
+    // Injecting a custom protocol class into every session config — even one whose
+    // canInitWithRequest always returns NO — breaks Zalo's file/sticker uploads.
+    if (!ZXAnyBlockEnabled()) {
+        ZXLog(@"network filter idle (all toggles off)");
+        return;
+    }
     [NSURLProtocol registerClass:[ZXBlockProtocol class]]; // NSURLSession.sharedSession
     ZXWrapConfigFactory(@selector(defaultSessionConfiguration));
     ZXWrapConfigFactory(@selector(ephemeralSessionConfiguration));
