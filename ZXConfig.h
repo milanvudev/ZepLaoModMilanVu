@@ -19,6 +19,7 @@
 #define ZXK_TTL_OVERRIDE           @"enable_msg_ttl_override"
 #define ZXK_FLOATING_TABBAR        @"floating_tabbar_glass"
 #define ZXK_ENABLE_E2EE            @"enable_e2ee"
+#define ZXK_CALL_RECORD            @"enable_call_record"
 
 @interface ZXConfig : NSObject
 + (void)registerDefaults;

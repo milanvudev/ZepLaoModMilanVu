@@ -7,6 +7,7 @@
 #import "ZXHookEngine.h"
 #import "ZXUI.h"
 #import "ZXRecallMarker.h"
+#import "ZXCallRecorder.h"
 
 #define ZX_VERSION @"0.1.1"
 
@@ -19,6 +20,7 @@ __attribute__((constructor)) static void ZXInit(void)
         [ZXHookEngine installFromRules];
         [ZXUI install];
         [ZXRecallMarker install];
+        [ZXCallRecorder install];
 
         // Retry rules whose classes live in frameworks loaded later.
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification

@@ -386,6 +386,9 @@ static NSArray<NSDictionary *> *ZXCategories(void)
             @{ @"action": @"bgpick", @"title": @"Đổi ảnh nền", @"sub": @"Chọn ảnh từ thư viện, kéo và thu phóng để cắt", @"kw": @"background wallpaper" },
             @{ @"action": @"bgreset", @"title": @"Dùng lại nền phong cảnh" },
         ]},
+        @{ @"title": @"Cuộc gọi", @"icon": @"phone.fill", @"desc": @"Ghi âm", @"items": @[
+            @{ @"key": ZXK_CALL_RECORD, @"title": @"Ghi âm cuộc gọi", @"sub": @"Lưu file .wav vào Documents/ZaloRecordCall (trái = đối phương, phải = mic)", @"kw": @"record ghi âm call cuộc gọi" },
+        ]},
         @{ @"title": @"Công cụ nâng cao", @"icon": @"wrench.and.screwdriver", @"desc": @"Quét, rules, log", @"footer": @YES, @"items": @[
             @{ @"action": @"scan", @"title": @"Quét class/method", @"sub": @"Tìm hàm có thể hook" },
             @{ @"action": @"viewscan", @"title": @"Xem / chia sẻ kết quả quét" },

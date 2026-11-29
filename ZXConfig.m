@@ -37,6 +37,7 @@ static NSUserDefaults *ZXDefaults(void)
         ZXK_VIDEO_ORIGINAL: @YES,
         ZXK_FLOATING_TABBAR: @NO,
         ZXK_ENABLE_E2EE: @NO,
+        ZXK_CALL_RECORD: @YES,
         kTTL: @0,
         kUID: @"",
         kTabBarIdle: @10,
