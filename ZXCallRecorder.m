@@ -148,9 +148,10 @@ static const NSUInteger kMaxPCMSamples = 48000 * 60 * 20; // ~20 phút mỗi chi
 static NSFileHandle *gFile;
 static NSString *gFilePath;
 static uint64_t gFramesWritten;
-static BOOL gRecording;
+static volatile BOOL gRecording;
 static NSTimeInterval gLastCallSeen;
 static dispatch_source_t gWriterTimer;
+static volatile int32_t gRecCmd; // 0 none, 1 start, 2 stop (set từ nút nổi)
 
 static NSString *ZXRecordingsDir(void)
 {
@@ -396,19 +397,148 @@ static void ZXStopRecording(void)
     ZXLog(@"callrec: saved %@ (%llu frames)", gFilePath, (unsigned long long)gFramesWritten);
 }
 
+// ---------------------------------------------------------------- floating record button
+
+@interface ZXRecBtnHost : NSObject
++ (void)onTap:(UIButton *)b;
+@end
+
+@implementation ZXRecBtnHost
++ (void)onTap:(UIButton *)b
+{
+    gRecCmd = gRecording ? 2 : 1;
+}
+@end
+
+static UIWindow *gRecWin;
+static UIButton *gRecBtn;
+static UIImageView *gRecIcon;
+static BOOL gRecUIVisible;
+static BOOL gRecUIState;
+static BOOL gRecUIStateValid;
+
+static CGRect ZXScreenBounds(void);
+
+static void ZXApplyRecUI(BOOL visible, BOOL rec)
+{
+    if (!visible) {
+        if (gRecWin) gRecWin.hidden = YES;
+        return;
+    }
+    if (!gRecWin) {
+        CGFloat size = 56;
+        UIWindow *w = nil;
+        CGRect b = ZXScreenBounds();
+        CGRect frame = CGRectMake(b.size.width - size - 12, 56, size, size);
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *sc = nil;
+            for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]] &&
+                    ((UIWindowScene *)s).activationState == UISceneActivationStateForegroundActive) {
+                    sc = (UIWindowScene *)s; break;
+                }
+            }
+            w = sc ? [[UIWindow alloc] initWithWindowScene:sc] : [[UIWindow alloc] initWithFrame:frame];
+        } else {
+            w = [[UIWindow alloc] initWithFrame:frame];
+        }
+        w.frame = frame;
+        w.windowLevel = UIWindowLevelAlert + 120;
+        w.backgroundColor = UIColor.clearColor;
+        UIViewController *root = [UIViewController new];
+        root.view.backgroundColor = UIColor.clearColor;
+        w.rootViewController = root;
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.frame = CGRectMake(0, 0, size, size);
+        btn.layer.cornerRadius = size / 2;
+        btn.clipsToBounds = YES;
+        btn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
+        btn.layer.borderWidth = 1.5;
+        btn.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        [btn addTarget:[ZXRecBtnHost class] action:@selector(onTap:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(btn.bounds, 14, 14)];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.tintColor = UIColor.whiteColor;
+        iv.image = [UIImage systemImageNamed:@"mic.fill"];
+        [btn addSubview:iv];
+        gRecIcon = iv;
+        gRecBtn = btn;
+        [root.view addSubview:btn];
+        gRecWin = w;
+    }
+    gRecWin.hidden = NO;
+    if (rec != gRecUIState || !gRecUIStateValid) {
+        gRecUIState = rec;
+        gRecUIStateValid = YES;
+        if (rec) {
+            gRecBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.1 blue:0.1 alpha:0.9];
+            gRecIcon.image = [UIImage systemImageNamed:@"stop.fill"];
+        } else {
+            gRecBtn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
+            gRecIcon.image = [UIImage systemImageNamed:@"mic.fill"];
+        }
+    }
+}
+
+static CGRect ZXScreenBounds(void)
+{
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                ((UIWindowScene *)s).activationState == UISceneActivationStateForegroundActive)
+                return ((UIWindowScene *)s).coordinateSpace.bounds;
+        }
+    }
+    return UIScreen.mainScreen.bounds;
+}
+
+// gọi từ writer thread; chỉ dispatch khi trạng thái hiển thị/icon đổi
+static void ZXSyncRecUI(BOOL visible)
+{
+    BOOL st = gRecording;
+    if (visible == gRecUIVisible && gRecUIStateValid && st == gRecUIState) return;
+    gRecUIVisible = visible;
+    dispatch_async(dispatch_get_main_queue(), ^{ ZXApplyRecUI(visible, st); });
+}
+
+// giữ tối đa ~2 giây PCM trước khi bắt đầu ghi (pre-roll)
+static void ZXCapPCM(NSMutableData *d, NSUInteger maxBytes)
+{
+    if (d.length > maxBytes) {
+        NSData *tail = [d subdataWithRange:NSMakeRange(d.length - maxBytes, maxBytes)];
+        [d setData:tail];
+    }
+}
+
 static void ZXWriterTick(void)
 {
     @try {
         gTapEnabled = ZXConfigEnabled();
-        if (!gTapEnabled) { if (gRecording) ZXStopRecording(); return; }
+        if (!gTapEnabled) {
+            if (gRecording) ZXStopRecording();
+            ZXSyncRecUI(NO);
+            return;
+        }
         BOOL active = ZXCallUIActive();
         NSTimeInterval now = [NSDate date].timeIntervalSince1970;
         if (active) gLastCallSeen = now;
+
+        int cmd = gRecCmd;
+        if (cmd) {
+            gRecCmd = 0;
+            if (cmd == 1 && !gRecording && active) ZXStartRecording();
+            else if (cmd == 2 && gRecording) ZXStopRecording();
+        }
+
         if (!gRecording && active) {
+            // chưa ghi: chỉ giữ pre-roll ~2s, không tự động ghi
             pthread_mutex_lock(&gPCMLock);
-            BOOL has = gRemotePCM.length + gLocalPCM.length > 9600; // ~100ms @48k
+            NSUInteger cap = (NSUInteger)(gRemoteRate * 2 * 2);
+            ZXCapPCM(gRemotePCM, cap);
+            ZXCapPCM(gLocalPCM, cap);
             pthread_mutex_unlock(&gPCMLock);
-            if (has) ZXStartRecording();
         } else if (!gRecording && !active) {
             // không có call UI (vd ghi tin thoại) -> vứt PCM cũ, tránh ghi nhầm
             pthread_mutex_lock(&gPCMLock);
@@ -419,6 +549,7 @@ static void ZXWriterTick(void)
             if (!active && now - gLastCallSeen > 8) ZXStopRecording();
             else ZXFlushAudio();
         }
+        ZXSyncRecUI(gTapEnabled && active);
     } @catch (NSException *e) {}
 }
 
