@@ -8,7 +8,7 @@
 #import "ZXUI.h"
 #import "ZXRecallMarker.h"
 
-#define ZX_VERSION @"0.1.0"
+#define ZX_VERSION @"0.1.1"
 
 __attribute__((constructor)) static void ZXInit(void)
 {

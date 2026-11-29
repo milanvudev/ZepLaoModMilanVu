@@ -16,8 +16,11 @@ jobs:
         if: matrix.scheme == 'rootful'
         run: make package FINALPACKAGE=1
       - name: Build rootless
-        if: matrix.scheme == 'rootless' || matrix.scheme == 'roothide'
+        if: matrix.scheme == 'rootless'
         run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+      - name: Build roothide
+        if: matrix.scheme == 'roothide'
+        run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
       - uses: actions/upload-artifact@v4
         with:
           name: ZepLaoModMilanVu-${{ matrix.scheme }}
