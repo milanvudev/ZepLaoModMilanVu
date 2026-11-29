@@ -15,12 +15,11 @@ jobs:
       - name: Build rootful
         if: matrix.scheme == 'rootful'
         run: make package FINALPACKAGE=1
-      - name: Build rootless
-        if: matrix.scheme == 'rootless'
+      # theos has no 'roothide' package scheme; roothide uses the same /var/jb
+      # prefix as rootless, so the roothide artifact is the rootless build.
+      - name: Build rootless / roothide
+        if: matrix.scheme == 'rootless' || matrix.scheme == 'roothide'
         run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-      - name: Build roothide
-        if: matrix.scheme == 'roothide'
-        run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
       - uses: actions/upload-artifact@v4
         with:
           name: ZepLaoModMilanVu-${{ matrix.scheme }}
