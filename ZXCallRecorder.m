@@ -35,7 +35,10 @@ static void ZXRebindSection(struct ZXRebinding rebindings[], int count,
     for (uint32_t i = 0; i < size / sizeof(void *); i++) {
         uint32_t idx = indirect[i];
         if (idx == INDIRECT_SYMBOL_ABS || idx == INDIRECT_SYMBOL_LOCAL) continue;
-        char *symName = strtab + symtab[idx].n_strx;
+        // n_strx là member đầu của nlist_64 (offset 0) trong mọi layout
+        uint32_t strx;
+        memcpy(&strx, (const char *)symtab + (size_t)idx * sizeof(struct nlist_64), sizeof(strx));
+        char *symName = strtab + strx;
         for (int j = 0; j < count; j++) {
             if (symName[0] && strcmp(symName, rebindings[j].name) == 0) {
                 if (data[i] != rebindings[j].replacement) {
@@ -55,12 +58,12 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
     if (header->magic != MH_MAGIC_64) return;
     // arm64: symtab dùng nlist_64
     struct load_command *cmd = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
-    segment_command_64 *linkedit = NULL;
+    struct segment_command_64 *linkedit = NULL;
     struct symtab_command *symtabCmd = NULL;
     struct dysymtab_command *dysymtabCmd = NULL;
     for (uint32_t i = 0; i < header->ncmds; i++) {
         if (cmd->cmd == LC_SEGMENT_64) {
-            segment_command_64 *seg = (segment_command_64 *)cmd;
+            struct segment_command_64 *seg = (struct segment_command_64 *)cmd;
             if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit = seg;
         } else if (cmd->cmd == LC_SYMTAB) {
             symtabCmd = (struct symtab_command *)cmd;
@@ -77,9 +80,9 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
     cmd = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
     for (uint32_t i = 0; i < header->ncmds; i++) {
         if (cmd->cmd == LC_SEGMENT_64) {
-            segment_command_64 *seg = (segment_command_64 *)cmd;
+            struct segment_command_64 *seg = (struct segment_command_64 *)cmd;
             for (uint32_t s = 0; s < seg->nsects; s++) {
-                struct section_64 *s64 = (struct section_64 *)((uintptr_t)seg + sizeof(segment_command_64)) + s;
+                struct section_64 *s64 = (struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64)) + s;
                 // sectname là char[16] không null-terminate khi đủ 16 ký tự
                 // ("__la_symbol_ptr" = 16) -> phải strncmp, không strcmp
                 BOOL isPtr = strncmp(s64->sectname, "__la_symbol_ptr", 16) == 0 ||
@@ -251,8 +254,7 @@ static OSStatus ZXTapRender(void *inRefCon, AudioUnitRenderActionFlags *ioAction
 static BOOL ZXIsCallbackProp(UInt32 prop)
 {
     return prop == kAudioUnitProperty_SetRenderCallback ||
-           prop == kAudioOutputUnitProperty_SetInputCallback ||
-           prop == kAudioOutputUnitProperty_SetOutputCallback;
+           prop == kAudioOutputUnitProperty_SetInputCallback;
 }
 
 static OSStatus (*orig_AudioUnitSetProperty)(AudioUnit, AudioUnitScope, AudioUnitElement,
