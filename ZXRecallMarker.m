@@ -20,6 +20,7 @@ static void ZXStoreInit(void)
         gLock = [NSObject new];
         gIds = [NSMutableSet new];
         gAppClassCache = [NSMutableDictionary new];
+        gKeyNamesCache = [NSMutableDictionary new];
         NSData *d = [NSData dataWithContentsOfFile:ZXIdsPath()];
         id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
         if ([j isKindOfClass:[NSArray class]]) [gIds addObjectsFromArray:j];
@@ -82,8 +83,15 @@ static NSString *ZXNormalizeId(id v)
     return nil;
 }
 
+static NSMutableDictionary<NSValue *, NSArray<NSString *> *> *gKeyNamesCache;
+
 static NSArray<NSString *> *ZXKeyNames(Class k)
 {
+    NSValue *key = [NSValue valueWithPointer:k];
+    @synchronized (gLock) {
+        NSArray<NSString *> *cached = gKeyNamesCache[key];
+        if (cached) return cached;
+    }
     NSMutableArray *names = [NSMutableArray new];
     unsigned n = 0;
     objc_property_t *props = class_copyPropertyList(k, &n);
@@ -92,7 +100,9 @@ static NSArray<NSString *> *ZXKeyNames(Class k)
     Ivar *ivars = class_copyIvarList(k, &n);
     for (unsigned i = 0; i < n; i++) { const char *nm = ivar_getName(ivars[i]); if (nm) [names addObject:@(nm)]; }
     free(ivars);
-    return names;
+    NSArray<NSString *> *result = [names copy];
+    @synchronized (gLock) { gKeyNamesCache[key] = result; }
+    return result;
 }
 
 /// Collect id-like values (message ids) from obj, recursing once into app-defined objects.
@@ -205,19 +215,31 @@ static UIView *ZXFindBubble(UIView *content)
     return best;
 }
 
+/// Only chat/message cells can display the recall note; everything else is skipped cheaply.
+static BOOL ZXCellNameRelevant(NSString *cn)
+{
+    NSString *l = cn.lowercaseString;
+    return [l containsString:@"chat"] || [l containsString:@"message"] ||
+           [l containsString:@"msg"] || [l containsString:@"bubble"];
+}
+
 static void ZXUpdateCell(UIView *cell)
 {
     ZXStoreInit();
     if (![ZXConfig boolForKey:ZXK_RECALL_NOTE]) { ZXRemoveLabel(cell); return; }
     if (!ZXIsAppClass([cell class])) return;
 
+    NSUInteger count;
+    @synchronized (gLock) { count = gIds.count; }
+    // Nothing marked yet -> zero work per cell. Non-chat cells are skipped by name.
+    if (count == 0 || !ZXCellNameRelevant(NSStringFromClass([cell class]))) {
+        ZXRemoveLabel(cell);
+        return;
+    }
+
     NSString *usedKey = nil;
     id item = ZXCellItem(cell, &usedKey);
     ZXDiagnoseCell(cell, item, usedKey);
-
-    NSUInteger count;
-    @synchronized (gLock) { count = gIds.count; }
-    if (count == 0) return;
     if (!item) { ZXRemoveLabel(cell); return; }
 
     NSDictionary *cache = objc_getAssociatedObject(cell, &kCacheKey);
