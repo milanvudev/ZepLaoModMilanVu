@@ -27,7 +27,7 @@ static int gRebindingCount;
 
 static void ZXRebindSection(struct ZXRebinding rebindings[], int count,
                             uint32_t size, uint32_t reserved1,
-                            uintptr_t addr, intptr_t slide, nlist_64 *symtab,
+                            uintptr_t addr, intptr_t slide, struct nlist_64 *symtab,
                             char *strtab, uint32_t *indirectsym)
 {
     uint32_t *indirect = indirectsym + reserved1;
@@ -71,7 +71,7 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
     }
     if (!linkedit || !symtabCmd || !dysymtabCmd) return;
     uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
-    nlist_64 *symtab = (nlist_64 *)(linkeditBase + symtabCmd->symoff);
+    struct nlist_64 *symtab = (struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
     char *strtab = (char *)(linkeditBase + symtabCmd->stroff);
     uint32_t *indirectsym = (uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
     cmd = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
@@ -80,11 +80,13 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
             segment_command_64 *seg = (segment_command_64 *)cmd;
             for (uint32_t s = 0; s < seg->nsects; s++) {
                 struct section_64 *s64 = (struct section_64 *)((uintptr_t)seg + sizeof(segment_command_64)) + s;
-                BOOL isPtr = strcmp(s64->sectname, "__la_symbol_ptr") == 0 ||
-                             strcmp(s64->sectname, "__nl_symbol_ptr") == 0 ||
-                             strcmp(s64->sectname, "__got") == 0;
+                // sectname là char[16] không null-terminate khi đủ 16 ký tự
+                // ("__la_symbol_ptr" = 16) -> phải strncmp, không strcmp
+                BOOL isPtr = strncmp(s64->sectname, "__la_symbol_ptr", 16) == 0 ||
+                             strncmp(s64->sectname, "__nl_symbol_ptr", 16) == 0 ||
+                             strncmp(s64->sectname, "__got", 16) == 0;
                 // chỉ __DATA (ghi được); __DATA_CONST/__got bị bảo vệ trên arm64e
-                BOOL inData = strcmp(seg->segname, "__DATA") == 0;
+                BOOL inData = strncmp(seg->segname, "__DATA", 16) == 0;
                 if (!isPtr || !inData) continue;
                 ZXRebindSection(rebindings, count, s64->size,
                                 s64->reserved1, s64->addr, slide, symtab, strtab, indirectsym);
@@ -94,6 +96,11 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
     }
 }
 
+static void ZXRebindImageAdded(const struct mach_header *h, intptr_t slide)
+{
+    ZXRebindImage(h, slide, gRebindings, gRebindingCount);
+}
+
 static void ZXRebindAll(void)
 {
     uint32_t n = _dyld_image_count();
@@ -101,9 +108,8 @@ static void ZXRebindAll(void)
         ZXRebindImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
                       gRebindings, gRebindingCount);
     }
-    _dyld_register_func_for_add_image(^(const struct mach_header *h, intptr_t slide) {
-        ZXRebindImage(h, slide, gRebindings, gRebindingCount);
-    });
+    // nhận C function pointer, KHÔNG phải block
+    _dyld_register_func_for_add_image(ZXRebindImageAdded);
 }
 
 // ---------------------------------------------------------------- tap context
@@ -385,7 +391,7 @@ static void ZXStopRecording(void)
     ZXWriteWAVHeader(dataBytes, rate);
     [gFile closeFile];
     gFile = nil; gRecording = NO;
-    ZXLog(@"callrec: saved %@ (%llu frames)", gFilePath, gFramesWritten);
+    ZXLog(@"callrec: saved %@ (%llu frames)", gFilePath, (unsigned long long)gFramesWritten);
 }
 
 static void ZXWriterTick(void)
