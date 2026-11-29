@@ -7,7 +7,9 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <dispatch/dispatch.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <string.h>
 #import <pthread.h>
