@@ -254,7 +254,7 @@ static OSStatus ZXHookedAudioUnitSetProperty(AudioUnit unit, AudioUnitScope scop
 {
     if (ZXIsCallbackProp(propID) && inData && inDataSize >= sizeof(AURenderCallbackStruct)) {
         AURenderCallbackStruct *cb = (AURenderCallbackStruct *)inData;
-        if (cb->inputProc != (AURenderCallbackProc)ZXTapRender) {
+        if (cb->inputProc != (AURenderCallback)ZXTapRender) {
             ZXTap *t = calloc(1, sizeof(ZXTap));
             t->orig = (AURenderProc)cb->inputProc;
             t->origRefCon = cb->inputProcRefCon;
@@ -269,7 +269,7 @@ static OSStatus ZXHookedAudioUnitSetProperty(AudioUnit unit, AudioUnitScope scop
                 t->isRemote = NO;
             }
             AURenderCallbackStruct wrapped;
-            wrapped.inputProc = (AURenderCallbackProc)ZXTapRender;
+            wrapped.inputProc = (AURenderCallback)ZXTapRender;
             wrapped.inputProcRefCon = t; // malloc, sống suốt process
             OSStatus st = orig_AudioUnitSetProperty(unit, scope, element, propID, &wrapped, sizeof(wrapped));
             if (st == noErr) {
