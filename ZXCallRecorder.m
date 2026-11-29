@@ -35,7 +35,7 @@ static void ZXRebindSection(struct ZXRebinding rebindings[], int count,
     for (uint32_t i = 0; i < size / sizeof(void *); i++) {
         uint32_t idx = indirect[i];
         if (idx == INDIRECT_SYMBOL_ABS || idx == INDIRECT_SYMBOL_LOCAL) continue;
-        char *symName = strtab + symtab[idx].n_un.n_strx;
+        char *symName = strtab + symtab[idx].n_strx;
         for (int j = 0; j < count; j++) {
             if (symName[0] && strcmp(symName, rebindings[j].name) == 0) {
                 if (data[i] != rebindings[j].replacement) {
