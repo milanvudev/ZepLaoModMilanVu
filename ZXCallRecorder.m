@@ -11,7 +11,10 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
+#import <mach-o/getsect.h>
+#import <mach-o/reloc.h>
 #import <string.h>
+#import <math.h>
 #import <pthread.h>
 
 // ---------------------------------------------------------------- fishhook (minimal, all images)
@@ -24,7 +27,7 @@ static int gRebindingCount;
 
 static void ZXRebindSection(struct ZXRebinding rebindings[], int count,
                             uint32_t size, uint32_t reserved1,
-                            uintptr_t addr, intptr_t slide, nlist_t *symtab,
+                            uintptr_t addr, intptr_t slide, nlist_64 *symtab,
                             char *strtab, uint32_t *indirectsym)
 {
     uint32_t *indirect = indirectsym + reserved1;
@@ -50,6 +53,7 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
                           struct ZXRebinding rebindings[], int count)
 {
     if (header->magic != MH_MAGIC_64) return;
+    // arm64: symtab dùng nlist_64
     struct load_command *cmd = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
     segment_command_64 *linkedit = NULL;
     struct symtab_command *symtabCmd = NULL;
@@ -67,7 +71,7 @@ static void ZXRebindImage(const struct mach_header *header, intptr_t slide,
     }
     if (!linkedit || !symtabCmd || !dysymtabCmd) return;
     uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
-    nlist_t *symtab = (nlist_t *)(linkeditBase + symtabCmd->symoff);
+    nlist_64 *symtab = (nlist_64 *)(linkeditBase + symtabCmd->symoff);
     char *strtab = (char *)(linkeditBase + symtabCmd->stroff);
     uint32_t *indirectsym = (uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
     cmd = (struct load_command *)((uintptr_t)header + sizeof(struct mach_header_64));
