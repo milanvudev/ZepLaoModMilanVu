@@ -6,6 +6,7 @@
 
 static NSMutableSet<NSString *> *gIds;
 static NSMutableDictionary<NSString *, NSNumber *> *gAppClassCache;
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gKeyNamesCache;
 static NSObject *gLock;
 static NSUInteger gVersion = 1;
 static BOOL gSaveScheduled;
@@ -83,11 +84,9 @@ static NSString *ZXNormalizeId(id v)
     return nil;
 }
 
-static NSMutableDictionary<NSValue *, NSArray<NSString *> *> *gKeyNamesCache;
-
 static NSArray<NSString *> *ZXKeyNames(Class k)
 {
-    NSValue *key = [NSValue valueWithPointer:k];
+    NSString *key = NSStringFromClass(k);
     @synchronized (gLock) {
         NSArray<NSString *> *cached = gKeyNamesCache[key];
         if (cached) return cached;
