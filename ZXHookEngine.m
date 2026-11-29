@@ -31,8 +31,24 @@ static NSString *ZXDescribeWord(ZXWord w, BOOL isObj)
 static void ZXTraceCall(NSString *tag, NSArray<NSNumber *> *objKinds, const ZXWord *args)
 {
     NSMutableString *out = [NSMutableString stringWithFormat:@"TRACE %@", tag];
-    for (NSUInteger i = 0; i < objKinds.count; i++)
+    for (NSUInteger i = 0; i < objKinds.count; i++) {
         [out appendFormat:@"\n    arg%lu = %@", (unsigned long)(i + 1), ZXDescribeWord(args[i], [objKinds[i] boolValue])];
+        // ZASendFileErrorInfo: append the rejection counters so we can see WHY a file failed.
+        if ([objKinds[i] boolValue] && args[i]) {
+            @try {
+                id o = (__bridge id)(void *)args[i];
+                if ([NSStringFromClass([o class]) containsString:@"SendFileErrorInfo"]) {
+                    NSMutableString *f = [NSMutableString stringWithString:@"        fields:"];
+                    for (NSString *k in @[@"total", @"passed", @"empty", @"oversize", @"overcount", @"others", @"storageFull"]) {
+                        id v = nil;
+                        @try { v = [o valueForKey:k]; } @catch (NSException *e) {}
+                        [f appendFormat:@" %@=%@", k, v ?: @"-"];
+                    }
+                    [out appendString:f];
+                }
+            } @catch (NSException *e) {}
+        }
+    }
     ZXLogImpl(out);
 }
 
@@ -86,7 +102,7 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     return [[ZXConfig dataDir] stringByAppendingPathComponent:@"rules.json"];
 }
 
-#define ZX_RULES_VERSION_MARK @"// zx-rules-version: 12"
+#define ZX_RULES_VERSION_MARK @"// zx-rules-version: 13"
 
 + (NSString *)defaultRulesJSON
 {
@@ -339,6 +355,35 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     @"    \"action\": \"log\"\n"
     @"  },\n"
     @"  {\n"
+    @"    \"id\": \"trace_sticker_tap_cell\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"StickerTableItemCell\",\n"
+    @"    \"selector\": \"handleTapAction:\",\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
+    @"    \"id\": \"trace_sticker_tap_cell2\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"ALStickerTableItemCell\",\n"
+    @"    \"selector\": \"handleTapAction:\",\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
+    @"    \"id\": \"trace_sticker_send_model\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"ZAStickerSendModel\",\n"
+    @"    \"selector\": \"createSendingChatElementWithEncryptor:error:\",\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
+    @"    \"id\": \"trace_fileobj_url\",\n"
+    @"    \"enabled\": true,\n"
+    @"    \"class\": \"FilePickerObject\",\n"
+    @"    \"selector\": \"fileObjectWithURL:\",\n"
+    @"    \"classMethod\": true,\n"
+    @"    \"action\": \"log\"\n"
+    @"  },\n"
+    @"  {\n"
     @"    \"id\": \"e2ee_enable_all\",\n"
     @"    \"enabled\": true,\n"
     @"    \"class\": \"E2EEChatFlowManager\",\n"
@@ -420,7 +465,7 @@ static void ZXApplyVideoOriginal(id cfg, id info)
     @"    \"configKey\": \"enable_e2ee\"\n"
     @"  }\n"
     @"]\n"
-    @"// zx-rules-version: 12\n";
+    @"// zx-rules-version: 13\n";
 }
 
 + (void)ensureRulesFile
