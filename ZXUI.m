@@ -1349,6 +1349,11 @@ static CGRect ZXFloatingTabBarFrame(UIView *bar, CGRect proposed)
     CGFloat width = proposed.size.width > 0 ? proposed.size.width : bar.superview.bounds.size.width;
     CGFloat bottom = proposed.origin.y + proposed.size.height;
     if (width <= 0 || bottom <= 0) return proposed;
+    // Idempotent: frame đã ở dạng floating (cao 56, hẹp hơn full-width) thì trả
+    // nguyên — setFrame:/layoutSubviews của chính ta gọi lại hàm này, transform
+    // lần 2 sẽ làm bar trôi lên + co lại mỗi layout pass.
+    CGFloat fullW = bar.superview ? bar.superview.bounds.size.width : width;
+    if (proposed.size.height == 56 && proposed.size.width <= fullW - 20) return proposed;
     UIWindow *w = bar.window ?: ZXKeyWindow();
     CGFloat safeBottom = w ? w.safeAreaInsets.bottom : 0;
     CGFloat margin = 14, height = 56;
@@ -1700,7 +1705,16 @@ static const char kZXTabBarCollapserKey;
 - (void)tick
 {
     UIView *bar = self.bar;
-    if (!bar || bar.hidden || bar.alpha < 0.5 || !ZXFloatingTabBarOn()) {
+    if (!bar) return;
+    // Auto Layout của Zalo đặt lại frame bar qua setBounds:/setCenter: mỗi layout
+    // pass — KHÔNG qua -setFrame: nên swizzle trên bar không bắt được, và bounds
+    // (size) không đổi nên -layoutSubviews cũng không fire. Ép lại frame floating
+    // mỗi display frame: chỉ tốn 1 so sánh khi frame đã đúng.
+    if (ZXFloatingTabBarOn() && !bar.hidden && bar.superview) {
+        CGRect want = ZXFloatingTabBarFrame(bar, bar.superview.bounds);
+        if (!CGRectEqualToRect(bar.frame, want)) bar.frame = want;
+    }
+    if (bar.hidden || bar.alpha < 0.5 || !ZXFloatingTabBarOn()) {
         self.lens.hidden = YES;
         self.hasTarget = NO;
         return;
@@ -1757,7 +1771,7 @@ static void ZXAttachTabBarLens(UIView *bar)
     l = [ZXTabBarLens new];
     l.bar = bar;
     l.lens = [l makeLensView];
-    [bar insertSubview:l.lens atIndex:1]; // trên nền kính, dưới các nút tab
+    ZXInsertBelowTabButtons(bar, l.lens); // trên nền kính, dưới các nút tab (atIndex:1 có thể lọt xuống dưới glass)
     l.lens.hidden = YES;
     objc_setAssociatedObject(bar, &kZXTabBarLensKey, l, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [l start];

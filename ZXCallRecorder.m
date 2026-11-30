@@ -361,6 +361,8 @@ static void ZXStartRecording(void)
     f.dateFormat = @"yyyyMMdd_HHmmss";
     NSString *name = [NSString stringWithFormat:@"call_%@.wav", [f stringFromDate:[NSDate date]]];
     gFilePath = [[ZXRecordingsDir() stringByAppendingPathComponent:name] copy];
+    // fileHandleForWritingAtPath KHÔNG tạo file mới — phải tạo file rỗng trước.
+    [[NSFileManager defaultManager] createFileAtPath:gFilePath contents:nil attributes:nil];
     gFile = [NSFileHandle fileHandleForWritingAtPath:gFilePath];
     if (!gFile) { ZXLog(@"callrec: cannot create %@", gFilePath); return; }
     ZXWriteWAVHeader(0, (uint32_t)gRemoteRate);
