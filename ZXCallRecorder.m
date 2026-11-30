@@ -16,6 +16,9 @@
 #import <string.h>
 #import <math.h>
 #import <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 
 // ---------------------------------------------------------------- fishhook (minimal, all images)
 
@@ -170,7 +173,12 @@ static BOOL ZXConfigEnabled(void)
 static BOOL ZXVCIsCall(UIViewController *vc)
 {
     if (!vc) return NO;
-    if ([NSStringFromClass(vc.class) containsString:@"ZaloCall"]) return YES;
+    NSString *lc = NSStringFromClass(vc.class).lowercaseString;
+    // "ZaloCall" là tên cũ; Zalo có thể đặt *Call*ViewController / *Voip*Call*...
+    // -> chấp nhận mọi VC có "call" trong tên class, trừ recall/callback
+    // ("recall"/"callback" đều chứa "call" -> false positive).
+    if ([lc containsString:@"call"] && ![lc containsString:@"recall"] &&
+        ![lc containsString:@"callback"]) return YES;
     if (ZXVCIsCall(vc.presentedViewController)) return YES;
     for (UIViewController *c in vc.childViewControllers)
         if (ZXVCIsCall(c)) return YES;
@@ -181,8 +189,19 @@ static BOOL ZXCallUIActive(void)
 {
     // ZaloCallWindow là UIWindow riêng tồn tại suốt cuộc gọi (kể cả khi thu nhỏ);
     // một số màn call là presented VC trong window chính -> quét cả 2.
+    // Nới detect: chấp nhận mọi window có "call" trong tên class — nếu Zalo đổi
+    // tên (CallWindow, ZCCallWindow...) nút ghi âm vẫn hiện.
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if ([NSStringFromClass(w.class) containsString:@"ZaloCall"]) return YES;
+        NSString *wlc = NSStringFromClass(w.class).lowercaseString;
+        if ([wlc containsString:@"call"] && ![wlc containsString:@"recall"] &&
+            ![wlc containsString:@"callback"]) {
+            static NSString *lastWin;
+            if (![NSStringFromClass(w.class) isEqualToString:lastWin]) {
+                lastWin = NSStringFromClass(w.class);
+                ZXLog(@"callrec: call window = %@", lastWin);
+            }
+            return YES;
+        }
         if (ZXVCIsCall(w.rootViewController)) return YES;
     }
     return NO;
@@ -361,10 +380,13 @@ static void ZXStartRecording(void)
     f.dateFormat = @"yyyyMMdd_HHmmss";
     NSString *name = [NSString stringWithFormat:@"call_%@.wav", [f stringFromDate:[NSDate date]]];
     gFilePath = [[ZXRecordingsDir() stringByAppendingPathComponent:name] copy];
-    // fileHandleForWritingAtPath KHÔNG tạo file mới — phải tạo file rỗng trước.
-    [[NSFileManager defaultManager] createFileAtPath:gFilePath contents:nil attributes:nil];
+    // fileHandleForWritingAtPath trả nil nếu file chưa tồn tại — tạo trước bằng
+    // POSIX open(O_CREAT|O_TRUNC) cho chắc (createFileAtPath có lúc fail lặng).
+    int fd = open(gFilePath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+    else ZXLog(@"callrec: open() failed errno=%d path=%@", errno, gFilePath);
     gFile = [NSFileHandle fileHandleForWritingAtPath:gFilePath];
-    if (!gFile) { ZXLog(@"callrec: cannot create %@", gFilePath); return; }
+    if (!gFile) { ZXLog(@"callrec: cannot create %@ (errno=%d)", gFilePath, errno); return; }
     ZXWriteWAVHeader(0, (uint32_t)gRemoteRate);
     gFramesWritten = 0;
     gRecording = YES;

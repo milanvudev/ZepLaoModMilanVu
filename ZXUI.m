@@ -1299,36 +1299,44 @@ static const char kZXTabBarStyledKey;
 /// items; grabbing it at that moment froze our floating/glass styling onto a single giant
 /// button instead of 5 separate icons) so we don't grab an unrelated helper view, or the real
 /// bar before it is actually populated.
-static UIView *ZXFindTabBar(UIView *root)
+// Zalo hiện dùng ZDSTabBar (custom view trong ZADesignSystem) làm bar thật; UITabBar
+// tìm thấy có thể chỉ là bar ẩn/dự phòng. Duyệt DFS trả candidate đầu tiên nên có thể
+// ôm nhầm bar hidden -> mọi styling "thành công" nhưng vô hình. Gom TẤT CẢ candidate,
+// bỏ view tổ tiên (tránh float cả wrapper lẫn bar con), rồi ưu tiên bar đang hiển thị.
+static void ZXCollectTabBarCandidates(UIView *root, NSMutableArray<UIView *> *out)
 {
-    if (!root) return nil;
+    if (!root) return;
     NSString *lc = NSStringFromClass(root.class).lowercaseString;
     BOOL nameHit = [lc containsString:@"tabbar"] || [root isKindOfClass:[UITabBar class]];
-    // Nới detect: Zalo có thể đặt bar trong container tên khác (VD "ZDFloatView",
-    // "ZDTabBarWrapper") — miễn là nó chứa >=2 nút tab con và đủ rộng.
     NSInteger itemCount = 0;
     for (UIView *v in root.subviews)
         if ([NSStringFromClass(v.class) containsString:@"TabBarButton"]) itemCount++;
-    BOOL hasItems = itemCount >= 2;
     BOOL wide = root.bounds.size.width > 100;
-    // phải nằm ở nửa dưới màn hình (tab bar luôn sát đáy)
+    CGRect fr = [root convertRect:root.bounds toView:nil]; // sang toạ độ window
     UIWindow *w = root.window;
-    BOOL nearBottom = w && CGRectGetMaxY(root.frame) > w.bounds.size.height * 0.6;
-    if ((nameHit || (hasItems && wide && nearBottom)) && wide && hasItems) return root;
-    for (UIView *v in root.subviews) {
-        UIView *found = ZXFindTabBar(v);
-        if (found) return found;
-    }
-    return nil;
+    BOOL nearBottom = w && CGRectGetMaxY(fr) > w.bounds.size.height * 0.6;
+    // Class tên *TabBar: nút con của ZDSTabBar không nhất thiết tên "TabBarButton"
+    // -> chấp nhận bar có nhiều subview; view container vô danh vẫn đòi >=2 nút.
+    BOOL plausible = wide && nearBottom &&
+        (nameHit ? (itemCount >= 2 || root.subviews.count >= 4) : itemCount >= 2);
+    if (plausible) [out addObject:root];
+    for (UIView *v in root.subviews) ZXCollectTabBarCandidates(v, out);
 }
 
-static UIView *ZXFindTabBarInAnyWindow(void)
+static NSArray<UIView *> *ZXTabBarCandidates(void)
 {
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        UIView *found = ZXFindTabBar(w);
-        if (found) return found;
+    NSMutableArray<UIView *> *out = [NSMutableArray new];
+    for (UIWindow *w in UIApplication.sharedApplication.windows)
+        ZXCollectTabBarCandidates(w, out);
+    // bỏ candidate là tổ tiên của candidate khác (wrapper chứa bar thật)
+    NSMutableArray<UIView *> *leaf = [NSMutableArray new];
+    for (UIView *c in out) {
+        BOOL hasDesc = NO;
+        for (UIView *o in out)
+            if (o != c && [o isDescendantOfView:c]) { hasDesc = YES; break; }
+        if (!hasDesc) [leaf addObject:c];
     }
-    return nil;
+    return leaf;
 }
 
 static NSString *ZXClassChain(Class c)
@@ -1987,100 +1995,115 @@ static void ZXApplyFloatingTabBarState(UIView *bar)
 /// the tab bar was located at all and what class it actually is.
 static void ZXHookFloatingTabBar(void)
 {
-    UIView *bar = ZXFindTabBarInAnyWindow();
-    if (!bar) return;
-    Class cls = object_getClass(bar);
-    static NSMutableSet<NSString *> *hooked;
-    if (!hooked) hooked = [NSMutableSet new];
-    NSString *clsName = NSStringFromClass(cls);
-    if ([hooked containsObject:clsName]) { ZXApplyFloatingTabBarState(bar); return; }
+    NSArray<UIView *> *cands = ZXTabBarCandidates();
+    if (!cands.count) return;
+    // Log toàn bộ candidate 1 lần để chẩn đoán: class/hidden/alpha/frame cho
+    // biết bar nào thật sự đang hiển thị (UITabBar ẩn vs ZDSTabBar thật).
+    static BOOL loggedCands;
+    if (!loggedCands) {
+        loggedCands = YES;
+        for (UIView *c in cands)
+            ZXLog(@"tabbar cand: %@ hidden=%d alpha=%.2f win=%@ frame=%@",
+                  NSStringFromClass(object_getClass(c)), c.hidden, c.alpha,
+                  c.window ? @"Y" : @"N", NSStringFromCGRect(c.frame));
+    }
+    // Hook class của TỪNG candidate — Zalo có thể ẩn/hiện đổi bar theo màn hình.
+    for (UIView *bar in cands) {
+        Class cls = object_getClass(bar);
+        NSString *clsName = NSStringFromClass(cls);
+        static NSMutableSet<NSString *> *hooked;
+        if (!hooked) hooked = [NSMutableSet new];
+        if (![hooked containsObject:clsName]) {
+            [hooked addObject:clsName];
+            NSMutableString *subs = [NSMutableString new];
+            for (UIView *v in bar.subviews) [subs appendFormat:@"%@(%@) ", NSStringFromClass(v.class), NSStringFromCGRect(v.frame)];
+            ZXLog(@"tab bar candidate: %@ | chain: %@ | frame=%@ | subviews: %@",
+                  clsName, ZXClassChain(cls), NSStringFromCGRect(bar.frame), subs);
 
-    NSMutableString *subs = [NSMutableString new];
-    for (UIView *v in bar.subviews) [subs appendFormat:@"%@(%@) ", NSStringFromClass(v.class), NSStringFromCGRect(v.frame)];
-    ZXLog(@"tab bar candidate: %@ | chain: %@ | frame=%@ | subviews: %@",
-          clsName, ZXClassChain(cls), NSStringFromCGRect(bar.frame), subs);
-
-    SEL sel = @selector(setFrame:);
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    IMP orig = method_getImplementation(m);
-    IMP newImp = imp_implementationWithBlock(^(UIView *self_, CGRect frame) {
-        // Only float it while Zalo actually means to show it — not on screens (a photo viewer,
-        // a pushed detail screen) where Zalo hides the real bar; respect that instead of forcing
-        // it back on top of content it has nothing to do with.
-        if (ZXFloatingTabBarOn() && !self_.hidden) frame = ZXFloatingTabBarFrame(self_, frame);
-        ((void (*)(id, SEL, CGRect))orig)(self_, sel, frame);
-    });
-    if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m)))
-        method_setImplementation(m, newImp);
-
-    // Zalo pins this bar to its superview with Auto Layout constraints (full width, bottom
-    // edge), so most of the time UIKit's constraint solver sets its bounds/center directly
-    // instead of calling -setFrame: at all — our swizzle above never even runs, and the bar
-    // snaps right back to full-width/edge-to-edge on the very next layout pass (rotation, a
-    // cell loading, anything). Swizzling -layoutSubviews catches that: once Auto Layout has
-    // finished positioning the bar for this pass, we re-apply our floating frame on top of
-    // whatever it just computed, using the superview's bounds (not our own possibly-already-
-    // shrunk frame) as the reference so this stays stable instead of shrinking a little more
-    // on every single pass.
-    SEL layoutSel = @selector(layoutSubviews);
-    Method lm = class_getInstanceMethod(cls, layoutSel);
-    if (lm) {
-        IMP origLayout = method_getImplementation(lm);
-        IMP newLayoutImp = imp_implementationWithBlock(^(UIView *self_) {
-            ((void (*)(id, SEL))origLayout)(self_, layoutSel);
-            if (ZXFloatingTabBarOn()) {
-                CGRect full = self_.superview ? self_.superview.bounds : self_.frame;
-                CGRect want = ZXFloatingTabBarFrame(self_, full);
-                if (!CGRectEqualToRect(self_.frame, want)) self_.frame = want;
+            SEL sel = @selector(setFrame:);
+            Method m = class_getInstanceMethod(cls, sel);
+            if (m) {
+                IMP orig = method_getImplementation(m);
+                IMP newImp = imp_implementationWithBlock(^(UIView *self_, CGRect frame) {
+                    // Only float it while Zalo actually means to show it — not on screens (a photo viewer,
+                    // a pushed detail screen) where Zalo hides the real bar; respect that instead of forcing
+                    // it back on top of content it has nothing to do with.
+                    if (ZXFloatingTabBarOn() && !self_.hidden) frame = ZXFloatingTabBarFrame(self_, frame);
+                    ((void (*)(id, SEL, CGRect))orig)(self_, sel, frame);
+                });
+                if (!class_addMethod(cls, sel, newImp, method_getTypeEncoding(m)))
+                    method_setImplementation(m, newImp);
             }
-        });
-        if (!class_addMethod(cls, layoutSel, newLayoutImp, method_getTypeEncoding(lm)))
-            method_setImplementation(lm, newLayoutImp);
-    }
 
-    // Zalo can recreate or re-attach a tab bar of this same class later (returning from a
-    // modal/settings screen, a memory-pressure teardown, ...) without our discovery loop ever
-    // running again on it — that loop only fires for the first 60s after launch plus app-
-    // foreground events. The two swizzles above still force a fresh instance's *frame* into the
-    // floating shape (they are installed class-wide), but ZXStyleTabBarOnce's transparent
-    // background/corner radius and the blob/collapser only ever get attached through
-    // ZXApplyFloatingTabBarState, which that fresh instance would never receive. The visible
-    // result was a correctly-sized-but-still-opaque, square, full-width bar on screens reached
-    // a while after launch. Swizzling -didMoveToWindow catches every instance the moment it
-    // joins a window, however/whenever it was created, and (re)applies the full floating state.
-    SEL windowSel = @selector(didMoveToWindow);
-    Method wm = class_getInstanceMethod(cls, windowSel);
-    if (wm) {
-        IMP origWindow = method_getImplementation(wm);
-        IMP newWindowImp = imp_implementationWithBlock(^(UIView *self_) {
-            ((void (*)(id, SEL))origWindow)(self_, windowSel);
-            if (self_.window) ZXApplyFloatingTabBarState(self_);
-        });
-        if (!class_addMethod(cls, windowSel, newWindowImp, method_getTypeEncoding(wm)))
-            method_setImplementation(wm, newWindowImp);
-    }
+            // Zalo pins this bar to its superview with Auto Layout constraints (full width, bottom
+            // edge), so most of the time UIKit's constraint solver sets its bounds/center directly
+            // instead of calling -setFrame: at all — our swizzle above never even runs, and the bar
+            // snaps right back to full-width/edge-to-edge on the very next layout pass (rotation, a
+            // cell loading, anything). Swizzling -layoutSubviews catches that: once Auto Layout has
+            // finished positioning the bar for this pass, we re-apply our floating frame on top of
+            // whatever it just computed, using the superview's bounds (not our own possibly-already-
+            // shrunk frame) as the reference so this stays stable instead of shrinking a little more
+            // on every single pass.
+            SEL layoutSel = @selector(layoutSubviews);
+            Method lm = class_getInstanceMethod(cls, layoutSel);
+            if (lm) {
+                IMP origLayout = method_getImplementation(lm);
+                IMP newLayoutImp = imp_implementationWithBlock(^(UIView *self_) {
+                    ((void (*)(id, SEL))origLayout)(self_, layoutSel);
+                    if (ZXFloatingTabBarOn()) {
+                        CGRect full = self_.superview ? self_.superview.bounds : self_.frame;
+                        CGRect want = ZXFloatingTabBarFrame(self_, full);
+                        if (!CGRectEqualToRect(self_.frame, want)) self_.frame = want;
+                    }
+                });
+                if (!class_addMethod(cls, layoutSel, newLayoutImp, method_getTypeEncoding(lm)))
+                    method_setImplementation(lm, newLayoutImp);
+            }
 
-    // The collapsed pill is a sibling view, not a subview of the bar, so it does not hide
-    // automatically along with it on screens where Zalo deliberately hides the real bar (a
-    // photo viewer, a pushed detail screen, ...). ZXTabBarCollapser already has the method for
-    // this (syncWithBarHidden:) — it just needed something to actually call it on every hide/
-    // show, which this swizzle provides.
-    SEL hiddenSel = @selector(setHidden:);
-    Method hm = class_getInstanceMethod(cls, hiddenSel);
-    if (hm) {
-        IMP origHidden = method_getImplementation(hm);
-        IMP newHiddenImp = imp_implementationWithBlock(^(UIView *self_, BOOL hidden) {
-            ((void (*)(id, SEL, BOOL))origHidden)(self_, hiddenSel, hidden);
-            ZXSyncTabBarVisibility(self_);
-        });
-        if (!class_addMethod(cls, hiddenSel, newHiddenImp, method_getTypeEncoding(hm)))
-            method_setImplementation(hm, newHiddenImp);
-    }
+            // Zalo can recreate or re-attach a tab bar of this same class later (returning from a
+            // modal/settings screen, a memory-pressure teardown, ...) without our discovery loop ever
+            // running again on it — that loop only fires for the first 60s after launch plus app-
+            // foreground events. The two swizzles above still force a fresh instance's *frame* into the
+            // floating shape (they are installed class-wide), but ZXStyleTabBarOnce's transparent
+            // background/corner radius and the blob/collapser only ever get attached through
+            // ZXApplyFloatingTabBarState, which that fresh instance would never receive. The visible
+            // result was a correctly-sized-but-still-opaque, square, full-width bar on screens reached
+            // a while after launch. Swizzling -didMoveToWindow catches every instance the moment it
+            // joins a window, however/whenever it was created, and (re)applies the full floating state.
+            SEL windowSel = @selector(didMoveToWindow);
+            Method wm = class_getInstanceMethod(cls, windowSel);
+            if (wm) {
+                IMP origWindow = method_getImplementation(wm);
+                IMP newWindowImp = imp_implementationWithBlock(^(UIView *self_) {
+                    ((void (*)(id, SEL))origWindow)(self_, windowSel);
+                    if (self_.window) ZXApplyFloatingTabBarState(self_);
+                });
+                if (!class_addMethod(cls, windowSel, newWindowImp, method_getTypeEncoding(wm)))
+                    method_setImplementation(wm, newWindowImp);
+            }
 
-    [hooked addObject:clsName];
-    ZXLog(@"floating tab bar hooked on %@", clsName);
-    ZXApplyFloatingTabBarState(bar);
+            // The collapsed pill is a sibling view, not a subview of the bar, so it does not hide
+            // automatically along with it on screens where Zalo deliberately hides the real bar (a
+            // photo viewer, a pushed detail screen, ...). ZXTabBarCollapser already has the method for
+            // this (syncWithBarHidden:) — it just needed something to actually call it on every hide/
+            // show, which this swizzle provides.
+            SEL hiddenSel = @selector(setHidden:);
+            Method hm = class_getInstanceMethod(cls, hiddenSel);
+            if (hm) {
+                IMP origHidden = method_getImplementation(hm);
+                IMP newHiddenImp = imp_implementationWithBlock(^(UIView *self_, BOOL hidden) {
+                    ((void (*)(id, SEL, BOOL))origHidden)(self_, hiddenSel, hidden);
+                    ZXSyncTabBarVisibility(self_);
+                });
+                if (!class_addMethod(cls, hiddenSel, newHiddenImp, method_getTypeEncoding(hm)))
+                    method_setImplementation(hm, newHiddenImp);
+            }
+        }
+        // Apply cho MỌI candidate (kể cả bar đang hidden — khi nó hiện lại sau này
+        // didMoveToWindow/state đã sẵn sàng). Bar hidden không tốn gì ngoài vài
+        // associated object.
+        ZXApplyFloatingTabBarState(bar);
+    }
 }
 
 // ---------------------------------------------------------------- installer
