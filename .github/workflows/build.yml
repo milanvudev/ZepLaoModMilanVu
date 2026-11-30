@@ -11,6 +11,10 @@ jobs:
         scheme: [ rootful, rootless, roothide ]
     steps:
       - uses: actions/checkout@v4
+      - name: Build Rust DSP lib
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build --release --target aarch64-apple-ios --manifest-path rust/Cargo.toml
       - uses: Randomblock1/theos-action@v1
       - name: Build rootful
         if: matrix.scheme == 'rootful'

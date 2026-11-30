@@ -118,6 +118,14 @@ static void ZXRebindAll(void)
     _dyld_register_func_for_add_image(ZXRebindImageAdded);
 }
 
+// DSP helpers trong rust/zxpcm (staticlib, build bằng cargo) — resample +
+// interleave stereo chạy ngoài ObjC runtime cho nhẹ.
+NSUInteger zx_resample_i16(const int16_t *src, NSUInteger n, double srcRate,
+                           double dstRate, int16_t *dst, NSUInteger cap);
+NSUInteger zx_interleave_stereo(const int16_t *r, NSUInteger nr,
+                                const int16_t *l, NSUInteger nl,
+                                int16_t *dst, NSUInteger cap);
+
 // ---------------------------------------------------------------- tap context
 
 typedef OSStatus (*AURenderProc)(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
@@ -356,21 +364,11 @@ static NSData *ZXResample(NSData *src, double srcRate, double dstRate)
     const int16_t *s = (const int16_t *)src.bytes;
     NSUInteger n = src.length / 2;
     double ratio = srcRate / dstRate;
-    NSUInteger outN = (NSUInteger)(n / ratio) + 2;
-    NSMutableData *out = [NSMutableData dataWithLength:outN * 2];
-    int16_t *o = (int16_t *)out.mutableBytes;
-    double pos = 0;
-    for (NSUInteger i = 0; i < outN; i++) {
-        NSUInteger idx = (NSUInteger)pos;
-        double frac = pos - idx;
-        if (idx + 1 < n) {
-            o[i] = (int16_t)(s[idx] * (1 - frac) + s[idx + 1] * frac);
-        } else if (idx < n) {
-            o[i] = s[idx];
-        }
-        pos += ratio;
-    }
-    return out;
+    NSUInteger cap = (NSUInteger)(n / ratio) + 2;
+    NSMutableData *out = [NSMutableData dataWithLength:cap * 2];
+    NSUInteger written = zx_resample_i16(s, n, srcRate, dstRate,
+                                         (int16_t *)out.mutableBytes, cap);
+    return written == cap ? out : [out subdataWithRange:NSMakeRange(0, written * 2)];
 }
 
 static void ZXStartRecording(void)
@@ -412,13 +410,11 @@ static void ZXFlushAudio(void)
     NSUInteger nr = r.length / 2, nl = l.length / 2, n = MAX(nr, nl);
     if (n == 0) return;
     NSMutableData *stereo = [NSMutableData dataWithLength:n * 4];
-    int16_t *sp = (int16_t *)stereo.mutableBytes;
-    for (NSUInteger i = 0; i < n; i++) {
-        sp[i * 2]     = i < nr ? rp[i] : 0; // trái: đối phương
-        sp[i * 2 + 1] = i < nl ? lp[i] : 0; // phải: mic
-    }
+    NSUInteger written = zx_interleave_stereo(rp, nr, lp, nl,
+                                              (int16_t *)stereo.mutableBytes, n * 2);
+    if (written < n) [stereo setLength:written * 4];
     [gFile writeData:stereo];
-    gFramesWritten += n;
+    gFramesWritten += written;
 }
 
 static void ZXStopRecording(void)

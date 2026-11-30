@@ -6,6 +6,7 @@
 #import "ZXAntiRecall.h"
 #import "ZXRecallMarker.h"
 #import "ZXBubble.h"
+#import "ZXCallRecorder.h"
 #import <objc/runtime.h>
 
 static UIWindow *ZXKeyWindow(void)
@@ -389,6 +390,7 @@ static NSArray<NSDictionary *> *ZXCategories(void)
         ]},
         @{ @"title": @"Cuộc gọi", @"icon": @"phone.fill", @"desc": @"Ghi âm", @"items": @[
             @{ @"key": ZXK_CALL_RECORD, @"title": @"Ghi âm cuộc gọi", @"sub": @"Lưu file .wav vào Documents/ZaloRecordCall (trái = đối phương, phải = mic)", @"kw": @"record ghi âm call cuộc gọi" },
+            @{ @"action": @"callrec", @"title": @"Bản ghi cuộc gọi", @"sub": @"Xem / chia sẻ file .wav — Save to Files, AirDrop… không cần Filza", @"kw": @"ghi âm file wav share" },
         ]},
         @{ @"title": @"Công cụ nâng cao", @"icon": @"wrench.and.screwdriver", @"desc": @"Quét, rules, log", @"footer": @YES, @"items": @[
             @{ @"action": @"scan", @"title": @"Quét class/method", @"sub": @"Tìm hàm có thể hook" },
@@ -779,12 +781,39 @@ static UIColor *ZXAccentText(void) { return [UIColor colorWithRed:0.02 green:0.3
     } else if ([action isEqualToString:@"clearcache"]) {
         [ZXAntiRecall clearCache];
         [self alert:@"Đã xóa" message:@"Bộ nhớ đệm tin nhắn đã được xóa."];
+    } else if ([action isEqualToString:@"callrec"]) {
+        [self shareCallRecordings];
     } else if ([action isEqualToString:@"log"]) {
         NSString *t = [NSString stringWithContentsOfFile:ZXLogPath() encoding:NSUTF8StringEncoding error:nil];
         [self pushText:(t ?: @"(trống)") editable:NO title:@"log.txt" save:nil];
     } else if ([action isEqualToString:@"exit"]) {
         exit(0);
     }
+}
+
+- (void)shareCallRecordings
+{
+    NSString *dir = [ZXCallRecorder recordingsDir];
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+    for (NSString *f in files)
+        if ([f.pathExtension.lowercaseString isEqualToString:@"wav"])
+            [urls addObject:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:f]]];
+    [urls sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent compare:b.lastPathComponent];
+    }];
+    if (!urls.count) {
+        [self alert:@"Chưa có bản ghi" message:@"Thư mục trống. Bật Ghi âm cuộc gọi, ghi trong cuộc gọi rồi thử lại."];
+        return;
+    }
+    UIActivityViewController *v = [[UIActivityViewController alloc]
+        initWithActivityItems:urls applicationActivities:nil];
+    if (v.popoverPresentationController) {
+        v.popoverPresentationController.sourceView = self.view;
+        v.popoverPresentationController.sourceRect =
+            CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+    }
+    [self presentViewController:v animated:YES completion:nil];
 }
 
 - (void)shareScan:(UIBarButtonItem *)sender

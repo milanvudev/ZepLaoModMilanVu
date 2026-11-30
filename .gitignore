@@ -2,3 +2,4 @@ packages/
 .theos/
 obj/
 *.deb
+rust/target/
