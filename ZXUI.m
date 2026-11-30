@@ -666,6 +666,12 @@ static UIColor *ZXAccentText(void) { return [UIColor colorWithRed:0.02 green:0.3
         });
     } else if ([item[@"key"] isEqualToString:ZXK_FLOATING_TABBAR]) {
         ZXHookFloatingTabBar();
+        // Bar có thể chưa tồn tại lúc bấm (đang ở màn con, bar bị gỡ/ẩn) ->
+        // retry 1s x 15 thay vì bỏ lỡ hoàn toàn.
+        if (sw.on) {
+            for (int i = 1; i <= 15; i++)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ZXHookFloatingTabBar(); });
+        }
     }
 }
 
@@ -1296,13 +1302,18 @@ static UIView *ZXFindTabBar(UIView *root)
 {
     if (!root) return nil;
     NSString *lc = NSStringFromClass(root.class).lowercaseString;
-    if (([lc containsString:@"tabbar"] || [root isKindOfClass:[UITabBar class]])
-        && root.bounds.size.width > 100) {
-        NSInteger itemCount = 0;
-        for (UIView *v in root.subviews)
-            if ([NSStringFromClass(v.class) containsString:@"TabBarButton"]) itemCount++;
-        if (itemCount >= 2) return root;
-    }
+    BOOL nameHit = [lc containsString:@"tabbar"] || [root isKindOfClass:[UITabBar class]];
+    // Nới detect: Zalo có thể đặt bar trong container tên khác (VD "ZDFloatView",
+    // "ZDTabBarWrapper") — miễn là nó chứa >=2 nút tab con và đủ rộng.
+    NSInteger itemCount = 0;
+    for (UIView *v in root.subviews)
+        if ([NSStringFromClass(v.class) containsString:@"TabBarButton"]) itemCount++;
+    BOOL hasItems = itemCount >= 2;
+    BOOL wide = root.bounds.size.width > 100;
+    // phải nằm ở nửa dưới màn hình (tab bar luôn sát đáy)
+    UIWindow *w = root.window;
+    BOOL nearBottom = w && CGRectGetMaxY(root.frame) > w.bounds.size.height * 0.6;
+    if ((nameHit || (hasItems && wide && nearBottom)) && wide && hasItems) return root;
     for (UIView *v in root.subviews) {
         UIView *found = ZXFindTabBar(v);
         if (found) return found;
