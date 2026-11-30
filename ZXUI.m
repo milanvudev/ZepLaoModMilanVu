@@ -1460,7 +1460,7 @@ static void ZXAttachTabBarBlob(UIView *bar)
     blob.layer.cornerRadius = 20;
     if (@available(iOS 13.0, *)) blob.layer.cornerCurve = kCACornerCurveContinuous;
     blob.clipsToBounds = YES;
-    [bar insertSubview:blob atIndex:1]; // above our background glass, below the tab buttons
+    ZXInsertBelowTabButtons(bar, blob); // trên nền kính, dưới các nút tab
 
     ZXTabBarBlob *h = [ZXTabBarBlob new];
     h.bar = bar;
@@ -1803,6 +1803,64 @@ static void ZXDetachTabBarCollapser(UIView *bar)
     objc_setAssociatedObject(bar, &kZXTabBarCollapserKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// Chèn view ngay dưới nút tab đầu tiên: trên mọi background (_UIBarBackground,
+// glass của ta) nhưng dưới các UITabBarButton -> glass nhìn thấy được.
+static void ZXInsertBelowTabButtons(UIView *bar, UIView *v)
+{
+    for (UIView *s in bar.subviews)
+        if ([NSStringFromClass(s.class) containsString:@"TabBarButton"]) {
+            [bar insertSubview:v belowSubview:s];
+            return;
+        }
+    [bar addSubview:v];
+}
+
+static BOOL ZXIsPositionalAttr(NSLayoutAttribute a)
+{
+    switch (a) {
+        case NSLayoutAttributeLeft: case NSLayoutAttributeRight:
+        case NSLayoutAttributeTop: case NSLayoutAttributeBottom:
+        case NSLayoutAttributeLeading: case NSLayoutAttributeTrailing:
+        case NSLayoutAttributeCenterX: case NSLayoutAttributeCenterY:
+        case NSLayoutAttributeWidth: case NSLayoutAttributeHeight:
+        case NSLayoutAttributeBaseline:
+            return YES;
+        default: return NO;
+    }
+}
+
+static const char kZXTabBarDisabledConstraintsKey;
+
+// Zalo ghim UITabBar bằng Auto Layout -> mọi setFrame/layoutSubviews đều bị
+// constraint solver ghi đè ở pass sau (bar "nguyên si"). Tắt các constraint
+// vị-kích-thước trỏ vào bar để frame floating thắng; lưu lại để khôi phục khi
+// toggle tắt. Constraint nội bộ của bar (giữ nút bên trong) không đụng tới.
+static void ZXRelaxTabBarConstraints(UIView *bar)
+{
+    if (!bar.superview) return;
+    if (objc_getAssociatedObject(bar, &kZXTabBarDisabledConstraintsKey)) return;
+    NSMutableArray *off = [NSMutableArray new];
+    for (NSLayoutConstraint *c in bar.superview.constraints) {
+        BOOL fi = c.firstItem == bar, si = c.secondItem == bar;
+        if (fi == si) continue; // cả 2 cùng là bar hoặc cùng không phải -> bỏ qua
+        if (!c.active) continue;
+        if (!ZXIsPositionalAttr(c.firstAttribute) && !ZXIsPositionalAttr(c.secondAttribute)) continue;
+        c.active = NO;
+        [off addObject:c];
+    }
+    objc_setAssociatedObject(bar, &kZXTabBarDisabledConstraintsKey, off, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [bar.superview setNeedsLayout];
+}
+
+static void ZXRestoreTabBarConstraints(UIView *bar)
+{
+    NSArray *off = objc_getAssociatedObject(bar, &kZXTabBarDisabledConstraintsKey);
+    if (!off) return;
+    for (NSLayoutConstraint *c in off) c.active = YES;
+    objc_setAssociatedObject(bar, &kZXTabBarDisabledConstraintsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [bar.superview setNeedsLayout];
+}
+
 static void ZXStyleTabBarOnce(UIView *bar)
 {
     if (objc_getAssociatedObject(bar, &kZXTabBarStyledKey)) return;
@@ -1839,6 +1897,11 @@ static void ZXStyleTabBarOnce(UIView *bar)
         @try { [bar setValue:[UIImage new] forKey:@"backgroundImage"]; } @catch (__unused id e) {}
     }
 
+    // Ẩn background gốc của bar — nó là view đục nằm trên glass nếu không che,
+    // và vuông góc đè lên góc bo của pill floating.
+    for (UIView *v in bar.subviews)
+        if ([NSStringFromClass(v.class) containsString:@"BarBackground"]) v.hidden = YES;
+
     UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:ZXTabBarGlassEffect()];
     glass.frame = bar.bounds;
     glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1846,7 +1909,7 @@ static void ZXStyleTabBarOnce(UIView *bar)
     if (@available(iOS 13.0, *)) glass.layer.cornerCurve = kCACornerCurveContinuous;
     glass.clipsToBounds = YES;
     glass.userInteractionEnabled = NO;
-    [bar insertSubview:glass atIndex:0];
+    ZXInsertBelowTabButtons(bar, glass); // trên _UIBarBackground, dưới các nút
 }
 
 static void ZXUnstyleTabBar(UIView *bar)
@@ -1858,6 +1921,8 @@ static void ZXUnstyleTabBar(UIView *bar)
     bar.layer.shadowOpacity = 0;
     for (UIView *v in bar.subviews.copy)
         if ([v isKindOfClass:[UIVisualEffectView class]]) [v removeFromSuperview];
+    for (UIView *v in bar.subviews)
+        if ([NSStringFromClass(v.class) containsString:@"BarBackground"]) v.hidden = NO;
     if ([bar isKindOfClass:[UITabBar class]]) {
         UITabBar *tb = (UITabBar *)bar;
         if (@available(iOS 13.0, *)) {
@@ -1877,14 +1942,22 @@ static BOOL ZXFloatingTabBarOn(void) { return [ZXConfig boolForKey:ZXK_FLOATING_
 static void ZXApplyFloatingTabBarState(UIView *bar)
 {
     if (!bar) return;
-    if (ZXFloatingTabBarOn()) {
+    static int lastLogged = -1;
+    int on = ZXFloatingTabBarOn();
+    if (on != lastLogged) {
+        lastLogged = on;
+        ZXLog(@"tabbar floating %@ (%@)", on ? @"ON" : @"OFF", NSStringFromClass(object_getClass(bar)));
+    }
+    if (on) {
         ZXStyleTabBarOnce(bar);
+        ZXRelaxTabBarConstraints(bar); // gỡ Auto Layout để frame floating không bị reset
         CGRect full = bar.superview ? bar.superview.bounds : bar.frame;
         bar.frame = ZXFloatingTabBarFrame(bar, full); // runs through our swizzled -setFrame: below
         ZXAttachTabBarBlob(bar);
         ZXAttachTabBarCollapser(bar);
         ZXAttachTabBarLens(bar);
     } else {
+        ZXRestoreTabBarConstraints(bar);
         ZXUnstyleTabBar(bar);
         ZXDetachTabBarBlob(bar);
         ZXDetachTabBarCollapser(bar);
