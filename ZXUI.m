@@ -1616,6 +1616,149 @@ static void ZXDetachTabBarBlob(UIView *bar)
 
 static const char kZXTabBarCollapserKey;
 
+// ---- liquid-glass selection lens -------------------------------------------------
+//
+// Port of the TabGlass demo's core idea: a glass capsule that lives *under* the
+// selected tab and glides to it with a spring, so the selection reads as a lens
+// of glass rather than a flat highlight. Tracks whichever TabBarButton reports
+// UIControlStateSelected; hides itself when nothing is selected (e.g. Zalo's
+// bar hidden on a pushed screen).
+
+@interface ZXTabBarLens : NSObject
+@property (nonatomic, weak) UIView *bar;
+@property (nonatomic, weak) UIView *lens;
+@property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, assign) CGRect lastTarget;
+@property (nonatomic, assign) BOOL hasTarget;
+@end
+
+@implementation ZXTabBarLens
+
+- (UIView *)makeLensView
+{
+    CGFloat h = 44;
+    UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 60, h)];
+    v.userInteractionEnabled = NO;
+    v.layer.cornerRadius = h / 2;
+    if (@available(iOS 13.0, *)) v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.layer.shadowColor = UIColor.blackColor.CGColor;
+    v.layer.shadowOpacity = 0.10;
+    v.layer.shadowRadius = 6;
+    v.layer.shadowOffset = CGSizeMake(0, 2);
+
+    // UIGlassEffect on iOS 26+; trên bản cũ fallback capsule trắng mờ + viền
+    // (gần chất "kính" của demo TabGlass).
+    Class gc = NSClassFromString(@"UIGlassEffect");
+    if (gc) {
+        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:ZXTabBarGlassEffect()];
+        ev.frame = v.bounds;
+        ev.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        ev.layer.cornerRadius = h / 2;
+        if (@available(iOS 13.0, *)) ev.layer.cornerCurve = kCACornerCurveContinuous;
+        ev.clipsToBounds = YES;
+        [v addSubview:ev];
+    } else {
+        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+        v.layer.borderWidth = 0.8;
+        v.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
+        // sheen gradient trên đỉnh giống highlight của pill trong demo
+        CAGradientLayer *sheen = [CAGradientLayer layer];
+        sheen.frame = CGRectMake(0, 0, 60, h / 2);
+        sheen.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.5].CGColor,
+                         (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        sheen.cornerRadius = h / 2;
+        [v.layer addSublayer:sheen];
+    }
+    return v;
+}
+
+- (UIView *)selectedButton
+{
+    for (UIView *v in self.bar.subviews) {
+        if (![NSStringFromClass(v.class) containsString:@"TabBarButton"]) continue;
+        if ([v isKindOfClass:[UIControl class]] && ((UIControl *)v).isSelected) return v;
+        @try {
+            NSNumber *sel = [v valueForKey:@"selected"];
+            if (sel.boolValue) return v;
+        } @catch (__unused id e) {}
+    }
+    return nil;
+}
+
+- (void)tick
+{
+    UIView *bar = self.bar;
+    if (!bar || bar.hidden || bar.alpha < 0.5 || !ZXFloatingTabBarOn()) {
+        self.lens.hidden = YES;
+        self.hasTarget = NO;
+        return;
+    }
+    UIView *btn = [self selectedButton];
+    if (!btn) { self.lens.hidden = YES; self.hasTarget = NO; return; }
+
+    // lens hơi tràn ra ngoài nút một chút, căn giữa theo nút
+    CGRect t = CGRectInset(btn.frame, -7, -5);
+    t.size.height = MAX(t.size.height, 44);
+    t.origin.y = btn.frame.origin.y + (btn.frame.size.height - t.size.height) / 2;
+
+    if (!self.hasTarget || !CGRectEqualToRect(t, self.lastTarget)) {
+        self.lastTarget = t;
+        self.hasTarget = YES;
+        CGRect from = self.lens.frame;
+        if (CGRectIsEmpty(from) || !self.lens.superview) from = t;
+        self.lens.hidden = NO;
+        self.lens.frame = from;
+        // spring hơi overshoot -> cảm giác "lỏng" như demo
+        [UIView animateWithDuration:0.45 delay:0
+               usingSpringWithDamping:0.68 initialSpringVelocity:0.9
+                               options:UIViewAnimationOptionAllowUserInteraction
+                            animations:^{ self.lens.frame = t; }
+                            completion:nil];
+    }
+    self.lens.hidden = NO;
+}
+
+- (void)start
+{
+    if (self.link) return;
+    self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+    [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)stop
+{
+    [self.link invalidate];
+    self.link = nil;
+    [self.lens removeFromSuperview];
+    self.lens = nil;
+    self.hasTarget = NO;
+}
+
+@end
+
+static const char kZXTabBarLensKey;
+
+static void ZXAttachTabBarLens(UIView *bar)
+{
+    ZXTabBarLens *l = objc_getAssociatedObject(bar, &kZXTabBarLensKey);
+    if (l) return;
+    l = [ZXTabBarLens new];
+    l.bar = bar;
+    l.lens = [l makeLensView];
+    [bar insertSubview:l.lens atIndex:1]; // trên nền kính, dưới các nút tab
+    l.lens.hidden = YES;
+    objc_setAssociatedObject(bar, &kZXTabBarLensKey, l, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [l start];
+}
+
+static void ZXDetachTabBarLens(UIView *bar)
+{
+    ZXTabBarLens *l = objc_getAssociatedObject(bar, &kZXTabBarLensKey);
+    if (!l) return;
+    [l stop];
+    objc_setAssociatedObject(bar, &kZXTabBarLensKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static void ZXNoteTabBarInteraction(UIView *bar)
 {
     ZXTabBarCollapser *c = objc_getAssociatedObject(bar, &kZXTabBarCollapserKey);
@@ -1729,10 +1872,12 @@ static void ZXApplyFloatingTabBarState(UIView *bar)
         bar.frame = ZXFloatingTabBarFrame(bar, full); // runs through our swizzled -setFrame: below
         ZXAttachTabBarBlob(bar);
         ZXAttachTabBarCollapser(bar);
+        ZXAttachTabBarLens(bar);
     } else {
         ZXUnstyleTabBar(bar);
         ZXDetachTabBarBlob(bar);
         ZXDetachTabBarCollapser(bar);
+        ZXDetachTabBarLens(bar);
         [bar setNeedsLayout];
     }
 }
