@@ -7,6 +7,7 @@
 #import "ZXRecallMarker.h"
 #import "ZXBubble.h"
 #import <objc/runtime.h>
+#include <stdio.h>
 
 static UIWindow *ZXKeyWindow(void)
 {
@@ -1641,67 +1642,144 @@ static void ZXDetachTabBarBlob(UIView *bar)
 
 static const char kZXTabBarCollapserKey;
 
-// Port of TabGlass/MotionController.swift + GlassPillView.swift: capsule kính
-// nằm dưới tab đang chọn, chạy bằng damped spring thật (response 0.32 /
-// damping 0.74), dãn theo tốc độ như chất lỏng, kèm quầng sáng phổ 2 đầu
-// (RimGlint), dải cầu vồng khi nhấn (press band) và flash ấm khi dừng + haptic.
+// ---- liquid-glass selection lens -------------------------------------------------
+//
+// Port of the TabGlass demo's core idea: a glass capsule that lives *under* the
+// selected tab and glides to it with a spring, so the selection reads as a lens
+// of glass rather than a flat highlight. Tracks whichever TabBarButton reports
+// UIControlStateSelected; hides itself when nothing is selected (e.g. Zalo's
+// bar hidden on a pushed screen).
 
-static UIColor *ZXHexColor(uint32_t hex)
+// ---- TabGlass-style lens face --------------------------------------------------
+//
+// Port của PillFace trong demo TabGlass (Capsule nhiều lớp): mặt kính gradient,
+// sheen sáng trên đỉnh, shade mềm dưới đáy, và 2 vệt quang phổ (RimGlint warm +
+// cool) lướt chậm quanh 2 đầu pill. Dùng CALayer thường nên chạy mọi iOS —
+// demo gốc là gradient phẳng chứ không phải blur thật, nên mặt này trung thành
+// hơn cả UIVisualEffectView.
+
+static UIColor *ZXHexA(uint32_t rgb, CGFloat a)
 {
-    return [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0
-                           green:((hex >> 8) & 0xFF) / 255.0
-                            blue:(hex & 0xFF) / 255.0 alpha:1];
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0 alpha:a];
 }
 
-// glowEnvelope của Theme.swift: 0 -> attack -> hold -> linear decay.
-static CGFloat ZXGlowEnv(CFTimeInterval start, CFTimeInterval now,
-                         CGFloat attack, CGFloat hold, CGFloat decay)
+static NSArray *ZXCGColors(NSArray<UIColor *> *colors)
 {
-    if (start <= 0) return 0;
-    CGFloat p = now - start;
-    if (p <= 0) return 0;
-    if (p < attack) return p / attack;
-    if (p < attack + hold) return 1;
-    return MAX(0, 1 - (p - attack - hold) / decay);
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:colors.count];
+    for (UIColor *c in colors) [a addObject:(id)c.CGColor];
+    return a;
 }
 
-// pressColor của Theme.swift: p in 0...1 -> rose->peach->yellow->white->ice->lavender.
-static UIColor *ZXPressColor(CGFloat p)
-{
-    static NSArray<UIColor *> *stops;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        stops = @[ZXHexColor(0xF4C6C6), ZXHexColor(0xF6D9B8), ZXHexColor(0xF5EFC2),
-                  [UIColor whiteColor], ZXHexColor(0xCDE6F2), ZXHexColor(0xD9D2F2)];
-    });
-    CGFloat n = stops.count;
-    CGFloat x = MIN(MAX(p, 0), 0.9999) * (n - 1);
-    NSInteger i = (NSInteger)x;
-    CGFloat f = x - i;
-    UIColor *a = stops[i], *b = stops[MIN(i + 1, (NSInteger)n - 1)];
-    CGFloat r1, g1, b1, a1, r2, g2, b2, a2;
-    [a getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
-    [b getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
-    return [UIColor colorWithRed:r1 + (r2 - r1) * f green:g1 + (g2 - g1) * f
-                            blue:b1 + (b2 - b1) * f alpha:a1 + (a2 - a1) * f];
+@interface ZXLensFace : UIView {
+    CAGradientLayer *_bg, *_sheen, *_shade, *_glintL, *_glintR;
+    BOOL _animated;
 }
+@end
+
+@implementation ZXLensFace
+
+- (instancetype)initWithFrame:(CGRect)f
+{
+    self = [super initWithFrame:f];
+    if (!self) return nil;
+    self.clipsToBounds = YES;
+    self.userInteractionEnabled = NO;
+    self.backgroundColor = UIColor.clearColor;
+
+    // 1. Mặt kính: sáng trên -> xám nhạt dưới (gần radial #EFEFEF->#B4B4B4 của demo)
+    _bg = [CAGradientLayer layer];
+    _bg.colors = ZXCGColors(@[ZXHexA(0xFFFFFF, 0.78), ZXHexA(0xE8E8E8, 0.62),
+                              ZXHexA(0xB4B4B4, 0.55)]);
+    _bg.locations = @[@0, @0.55, @1];
+    _bg.startPoint = CGPointMake(0.5, 0); _bg.endPoint = CGPointMake(0.5, 1);
+    [self.layer addSublayer:_bg];
+
+    // 2. Sheen trắng trên đỉnh (top edge highlight của demo)
+    _sheen = [CAGradientLayer layer];
+    _sheen.colors = ZXCGColors(@[[UIColor whiteColor colorWithAlphaComponent:0.5],
+                                 [UIColor whiteColor colorWithAlphaComponent:0.12],
+                                 [UIColor clearColor]]);
+    _sheen.locations = @[@0, @0.38, @0.6];
+    _sheen.startPoint = CGPointMake(0.5, 0); _sheen.endPoint = CGPointMake(0.5, 1);
+    [self.layer addSublayer:_sheen];
+
+    // 3. Shade mềm dưới đáy (inner shadow cảm giác bevel)
+    _shade = [CAGradientLayer layer];
+    _shade.colors = ZXCGColors(@[[UIColor clearColor], [UIColor clearColor],
+                                 [UIColor colorWithWhite:0 alpha:0.10],
+                                 [UIColor colorWithWhite:0 alpha:0.16]]);
+    _shade.locations = @[@0, @0.55, @0.85, @1];
+    _shade.startPoint = CGPointMake(0.5, 0); _shade.endPoint = CGPointMake(0.5, 1);
+    [self.layer addSublayer:_shade];
+
+    // 4+5. Hai vệt quang phổ ở 2 đầu pill (RimGlint warm/cool của demo)
+    _glintL = [self makeGlint:@[@"#FFD9B8", @"#FFFFFF", @"#FFB27A", @"#FFD9B8"]];
+    _glintR = [self makeGlint:@[@"#FF4D4D", @"#FFB02E", @"#FFE600", @"#2ECC71",
+                                 @"#00C2FF", @"#4D7CFE", @"#9B5CFF", @"#FF4D4D"]];
+    [self.layer addSublayer:_glintL];
+    [self.layer addSublayer:_glintR];
+    return self;
+}
+
+- (CAGradientLayer *)makeGlint:(NSArray<NSString *> *)hexes
+{
+    NSMutableArray *cols = [NSMutableArray new];
+    for (NSString *h in hexes) {
+        uint32_t rgb = 0;
+        sscanf(h.UTF8String + 1, "%x", &rgb);
+        [cols addObject:(id)ZXHexA(rgb, 0.9).CGColor];
+    }
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.colors = cols;
+    g.startPoint = CGPointMake(0, 0.5); g.endPoint = CGPointMake(1, 0.5);
+    return g;
+}
+
+static void ZXGlintAnimate(CALayer *l, NSTimeInterval dur)
+{
+    CABasicAnimation *rot = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    rot.fromValue = @(-0.35); rot.toValue = @(0.35);
+    rot.duration = dur; rot.autoreverses = YES; rot.repeatCount = HUGE_VALF;
+    CABasicAnimation *op = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    op.fromValue = @0.55; op.toValue = @0.9;
+    op.duration = dur * 0.7; op.autoreverses = YES; op.repeatCount = HUGE_VALF;
+    [l addAnimation:rot forKey:@"rot"];
+    [l addAnimation:op forKey:@"op"];
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.layer.cornerRadius = h / 2;
+    if (@available(iOS 13.0, *)) self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.borderWidth = 0.8;
+    self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
+    _bg.frame = _sheen.frame = _shade.frame = self.bounds;
+
+    // Glint ~52x34 scale theo pill (demo: 52*scale x 34*scale)
+    CGFloat gw = MIN(52, h * 1.15), gh = MIN(34, h * 0.75);
+    _glintL.bounds = _glintR.bounds = CGRectMake(0, 0, gw, gh);
+    _glintL.position = CGPointMake(h * 0.24, h * 0.36);
+    _glintR.position = CGPointMake(w - h * 0.24, h * 0.64);
+
+    if (!_animated) {
+        _animated = YES;
+        ZXGlintAnimate(_glintL, 6.0);   // ~6s sway cycle như demo
+        ZXGlintAnimate(_glintR, 7.3);   // lệch pha cho tự nhiên
+    }
+}
+
+@end
 
 @interface ZXTabBarLens : NSObject
 @property (nonatomic, weak) UIView *bar;
 @property (nonatomic, weak) UIView *lens;
 @property (nonatomic, strong) CADisplayLink *link;
-@property (nonatomic, assign) CGRect target;       // khung mong muốn, toạ độ bar
+@property (nonatomic, assign) CGRect lastTarget;
 @property (nonatomic, assign) BOOL hasTarget;
-@property (nonatomic, assign) CGFloat px, pv, ptx; // spring tâm pill + tốc độ + target
-@property (nonatomic, assign) CGFloat baseW, baseH;
-@property (nonatomic, assign) CGFloat lastV;
-@property (nonatomic, assign) BOOL wasMoving;
-@property (nonatomic, assign) CFTimeInterval lastTick;
-@property (nonatomic, assign) CFTimeInterval pressBeganAt;
-@property (nonatomic, assign) CFTimeInterval flashBeganAt;
-@property (nonatomic, assign) BOOL flashTop;
-@property (nonatomic, strong) UIImpactFeedbackGenerator *haptic;
-@property (nonatomic, strong) UIView *glintL, *glintR, *pressBand, *flashView;
 @end
 
 @implementation ZXTabBarLens
@@ -1711,89 +1789,14 @@ static UIColor *ZXPressColor(CGFloat p)
     CGFloat h = 44;
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 60, h)];
     v.userInteractionEnabled = NO;
-    v.layer.cornerRadius = h / 2;
-    if (@available(iOS 13.0, *)) v.layer.cornerCurve = kCACornerCurveContinuous;
     v.layer.shadowColor = UIColor.blackColor.CGColor;
-    v.layer.shadowOpacity = 0.10;
-    v.layer.shadowRadius = 6;
-    v.layer.shadowOffset = CGSizeMake(0, 2);
+    v.layer.shadowOpacity = 0.12;
+    v.layer.shadowRadius = 10;
+    v.layer.shadowOffset = CGSizeMake(0, 4);
 
-    // UIGlassEffect on iOS 26+; trên bản cũ fallback capsule trắng mờ + viền
-    // (gần chất "kính" của demo TabGlass).
-    Class gc = NSClassFromString(@"UIGlassEffect");
-    if (gc) {
-        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:ZXTabBarGlassEffect()];
-        ev.frame = v.bounds;
-        ev.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        ev.layer.cornerRadius = h / 2;
-        if (@available(iOS 13.0, *)) ev.layer.cornerCurve = kCACornerCurveContinuous;
-        ev.clipsToBounds = YES;
-        [v addSubview:ev];
-    } else {
-        v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
-        v.layer.borderWidth = 0.8;
-        v.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
-        // sheen gradient trên đỉnh giống highlight của pill trong demo
-        CAGradientLayer *sheen = [CAGradientLayer layer];
-        sheen.frame = CGRectMake(0, 0, 60, h / 2);
-        sheen.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.5].CGColor,
-                         (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
-        sheen.cornerRadius = h / 2;
-        [v.layer addSublayer:sheen];
-    }
-
-    // Hiệu ứng TabGlass — subview của lens nên nằm dưới các nút tab,
-    // đúng như glint/press band/flash trong demo nằm trong mặt pill.
-    self.glintL = [self makeGlintView:NO]; // warm, đầu trái
-    self.glintR = [self makeGlintView:YES]; // cool rainbow, đầu phải
-    [v addSubview:self.glintL];
-    [v addSubview:self.glintR];
-    self.pressBand = [self makeFxCapsule];
-    [v addSubview:self.pressBand];
-    self.flashView = [self makeFxCapsule];
-    self.flashView.backgroundColor = ZXHexColor(0xFFF6D8); // Palette.flashWarm
-    [v addSubview:self.flashView];
-    self.glintL.hidden = self.glintR.hidden = YES;
-    self.pressBand.hidden = self.flashView.hidden = YES;
-    return v;
-}
-
-// RimGlint: quầng gradient nón (conic) trong view elip, mask feather 2 đầu.
-// Màu quay cùng transform -> tương đương AngularGradient sweep của demo.
-- (UIView *)makeGlintView:(BOOL)cool
-{
-    UIView *g = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 48, 32)];
-    g.userInteractionEnabled = NO;
-    NSArray *cols = cool
-        ? @[(id)ZXHexColor(0xFF4D4D).CGColor, (id)ZXHexColor(0xFFB02E).CGColor,
-           (id)ZXHexColor(0xFFE600).CGColor, (id)ZXHexColor(0x2ECC71).CGColor,
-           (id)ZXHexColor(0x00C2FF).CGColor, (id)ZXHexColor(0x4D7CFE).CGColor,
-           (id)ZXHexColor(0x9B5CFF).CGColor, (id)ZXHexColor(0xFF4D4D).CGColor]
-        : @[(id)ZXHexColor(0xFFD9B8).CGColor, (id)[UIColor whiteColor].CGColor,
-           (id)ZXHexColor(0xFFB27A).CGColor, (id)ZXHexColor(0xFFD9B8).CGColor];
-    CAGradientLayer *cg = [CAGradientLayer layer];
-    cg.type = kCAGradientLayerConic;
-    cg.frame = g.bounds;
-    cg.colors = cols;
-    [g.layer addSublayer:cg];
-    // feather: clear -> white -> clear dọc trục dài của vệt sáng
-    CAGradientLayer *mask = [CAGradientLayer layer];
-    mask.frame = g.bounds;
-    mask.colors = @[(id)[UIColor clearColor].CGColor, (id)[UIColor whiteColor].CGColor,
-                    (id)[UIColor whiteColor].CGColor, (id)[UIColor clearColor].CGColor];
-    mask.locations = @[@0, @0.25, @0.75, @1];
-    mask.startPoint = CGPointMake(0, 0.5);
-    mask.endPoint = CGPointMake(1, 0.5);
-    g.layer.mask = mask;
-    return g;
-}
-
-- (UIView *)makeFxCapsule
-{
-    UIView *v = [[UIView alloc] init];
-    v.userInteractionEnabled = NO;
-    v.layer.cornerRadius = 4;
-    v.hidden = YES;
+    ZXLensFace *face = [[ZXLensFace alloc] initWithFrame:v.bounds];
+    face.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [v addSubview:face];
     return v;
 }
 
@@ -1825,132 +1828,31 @@ static UIColor *ZXPressColor(CGFloat p)
     if (bar.hidden || bar.alpha < 0.5 || !ZXFloatingTabBarOn()) {
         self.lens.hidden = YES;
         self.hasTarget = NO;
-        self.wasMoving = NO;
-        self.pressBeganAt = 0;
         return;
     }
     UIView *btn = [self selectedButton];
-    if (!btn) { self.lens.hidden = YES; self.hasTarget = NO; self.wasMoving = NO; return; }
+    if (!btn) { self.lens.hidden = YES; self.hasTarget = NO; return; }
 
     // lens hơi tràn ra ngoài nút một chút, căn giữa theo nút
     CGRect t = CGRectInset(btn.frame, -7, -5);
     t.size.height = MAX(t.size.height, 44);
     t.origin.y = btn.frame.origin.y + (btn.frame.size.height - t.size.height) / 2;
 
-    CFTimeInterval now = CACurrentMediaTime();
-    CGFloat dt = self.lastTick > 0 ? now - self.lastTick : 1.0 / 60.0;
-    self.lastTick = now;
-    dt = MIN(MAX(dt, 1.0 / 120.0), 1.0 / 20.0);
-
-    if (!self.hasTarget || !CGRectEqualToRect(t, self.target)) {
-        BOOL first = !self.hasTarget;
-        self.target = t;
+    if (!self.hasTarget || !CGRectEqualToRect(t, self.lastTarget)) {
+        self.lastTarget = t;
         self.hasTarget = YES;
-        self.baseW = t.size.width;
-        self.baseH = t.size.height;
-        self.ptx = t.origin.x + t.size.width / 2;
-        if (first) { self.px = self.ptx; self.pv = 0; }
-        // đổi tab: giữ nguyên vận tốc -> spring glides, đúng như demo
+        CGRect from = self.lens.frame;
+        if (CGRectIsEmpty(from) || !self.lens.superview) from = t;
+        self.lens.hidden = NO;
+        self.lens.frame = from;
+        // spring hơi overshoot -> cảm giác "lỏng" như demo
+        [UIView animateWithDuration:0.45 delay:0
+               usingSpringWithDamping:0.68 initialSpringVelocity:0.9
+                               options:UIViewAnimationOptionAllowUserInteraction
+                            animations:^{ self.lens.frame = t; }
+                            completion:nil];
     }
-
-    // SpringChannel của demo: semi-implicit Euler, omega = 2π/response.
-    CGFloat omega = 2 * M_PI / 0.32, z = 0.74;
-    CGFloat f = -omega * omega * (self.px - self.ptx) - 2 * z * omega * self.pv;
-    self.pv += f * dt;
-    self.px += self.pv * dt;
-
-    // Stretch theo tốc độ: norm = speed/2600 -> w +35%, h -6%.
-    CGFloat speed = fabs(self.pv);
-    CGFloat norm = MIN(1, speed / 2600);
-    CGFloat w = self.baseW * (1 + 0.35 * norm);
-    CGFloat h = self.baseH * (1 - 0.06 * norm);
-    CGFloat cy = self.target.origin.y + self.target.size.height / 2;
-    self.lens.frame = CGRectMake(self.px - w / 2, cy - h / 2, w, h);
     self.lens.hidden = NO;
-
-    // Landing detection -> flash ấm + haptic nhẹ (land() của demo).
-    CGFloat v = self.pv;
-    BOOL moving = fabs(self.px - self.ptx) > 0.6 || fabs(v) > 10;
-    if (moving) {
-        self.wasMoving = YES;
-        self.lastV = v;
-    } else if (self.wasMoving) {
-        self.wasMoving = NO;
-        self.flashBeganAt = now;
-        self.flashTop = self.lastV < 0; // đi sang trái -> flash mép trên
-        if (!self.haptic) self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleSoft];
-        [self.haptic impactOccurred];
-    }
-
-    [self updateEffectsWithSize:CGSizeMake(w, h) speed:speed now:now];
-}
-
-// Cập nhật glint / press band / landing flash mỗi frame — port phần render
-// time-based của PillFace (pressBand, landingFlash, RimGlint).
-- (void)updateEffectsWithSize:(CGSize)sz speed:(CGFloat)speed now:(CFTimeInterval)now
-{
-    CGFloat w = sz.width, h = sz.height, bevel = h * 0.14, scale = h / 56.0;
-
-    // RimGlint: sway ~6s, shimmer, xoay -32±6°, offset sway*5.
-    CGFloat cyc = now * 2 * M_PI / 6;
-    for (int i = 0; i < 2; i++) {
-        UIView *gl = i == 0 ? self.glintL : self.glintR;
-        CGFloat phase = i == 0 ? 0 : 2.1;
-        CGFloat sway = sin(cyc + phase);
-        CGFloat shim = 0.6 + 0.4 * sin(now * 1.1 + phase * 1.7);
-        CGFloat rot = (-32 + sway * 6) * M_PI / 180.0;
-        gl.transform = CGAffineTransformScale(CGAffineTransformMakeRotation(rot), scale, scale);
-        gl.alpha = shim * 0.85;
-        CGFloat gx = i == 0 ? h * 0.20 : w - h * 0.20;
-        CGFloat gy = i == 0 ? h * 0.34 : h * 0.66;
-        gl.center = CGPointMake(gx + sway * 5 * scale, gy + cos(cyc + phase) * 3 * scale);
-        gl.hidden = NO;
-    }
-
-    // Press band: chỉ sáng khi blob gesture đang began/changed (ngón tay đang
-    // nhấn/kéo trên bar), màu chạy theo pressColor, mờ dần khi pill chuyển động.
-    ZXTabBarBlob *blob = objc_getAssociatedObject(self.bar, &kZXTabBarBlobKey);
-    UILongPressGestureRecognizer *g = blob ? blob.gesture : nil;
-    BOOL pressing = g && (g.state == UIGestureRecognizerStateBegan ||
-                          g.state == UIGestureRecognizerStateChanged);
-    if (pressing && self.pressBeganAt == 0) {
-        self.pressBeganAt = now;
-        if (!self.haptic) self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleSoft];
-        [self.haptic prepare];
-    }
-    if (!pressing) self.pressBeganAt = 0;
-
-    CGFloat op = 0;
-    UIColor *pc = nil;
-    if (pressing) {
-        op = ZXGlowEnv(self.pressBeganAt, now, 0.06, 0.16, 0.22);
-        op *= 1 - MIN(1, speed / 1400);
-        CGFloat p = now - self.pressBeganAt;
-        if (p < 0.6) pc = ZXPressColor(MIN(MAX(p / 0.25, 0), 1));
-        else op = 0;
-    }
-    if (op > 0.01 && pc) {
-        self.pressBand.hidden = NO;
-        self.pressBand.alpha = op;
-        self.pressBand.backgroundColor = pc;
-        self.pressBand.layer.shadowColor = pc.CGColor;
-        self.pressBand.layer.shadowOpacity = 0.8;
-        self.pressBand.layer.shadowRadius = 5;
-        self.pressBand.frame = CGRectMake(w / 2 - w * 0.3, bevel * 0.55 - 4, w * 0.6, 8);
-    } else {
-        self.pressBand.hidden = YES;
-    }
-
-    // Landing flash: flashWarm ở mép trong dưới (trên nếu vừa đi sang trái).
-    CGFloat fop = ZXGlowEnv(self.flashBeganAt, now, 0.04, 0.06, 0.34);
-    if (fop > 0.01) {
-        self.flashView.hidden = NO;
-        self.flashView.alpha = fop;
-        CGFloat fy = self.flashTop ? bevel * 0.9 : h - bevel * 0.9;
-        self.flashView.frame = CGRectMake(w / 2 - w * 0.36, fy - 5, w * 0.72, 10);
-    } else {
-        self.flashView.hidden = YES;
-    }
 }
 
 - (void)start
@@ -1967,10 +1869,6 @@ static UIColor *ZXPressColor(CGFloat p)
     [self.lens removeFromSuperview];
     self.lens = nil;
     self.hasTarget = NO;
-    self.wasMoving = NO;
-    self.lastTick = 0;
-    self.pressBeganAt = 0;
-    self.flashBeganAt = 0;
 }
 
 @end
