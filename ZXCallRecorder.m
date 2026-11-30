@@ -152,6 +152,7 @@ static volatile BOOL gRecording;
 static NSTimeInterval gLastCallSeen;
 static dispatch_source_t gWriterTimer;
 static volatile int32_t gRecCmd; // 0 none, 1 start, 2 stop (set từ nút nổi)
+static volatile NSTimeInterval gRecCmdTime; // hết hạn sau 5s nếu chưa thực hiện
 
 static NSString *ZXRecordingsDir(void)
 {
@@ -166,11 +167,23 @@ static BOOL ZXConfigEnabled(void)
     return [ZXConfig boolForKey:ZXK_CALL_RECORD];
 }
 
+static BOOL ZXVCIsCall(UIViewController *vc)
+{
+    if (!vc) return NO;
+    if ([NSStringFromClass(vc.class) containsString:@"ZaloCall"]) return YES;
+    if (ZXVCIsCall(vc.presentedViewController)) return YES;
+    for (UIViewController *c in vc.childViewControllers)
+        if (ZXVCIsCall(c)) return YES;
+    return NO;
+}
+
 static BOOL ZXCallUIActive(void)
 {
-    // ZaloCallWindow là UIWindow riêng tồn tại suốt cuộc gọi (kể cả khi thu nhỏ).
+    // ZaloCallWindow là UIWindow riêng tồn tại suốt cuộc gọi (kể cả khi thu nhỏ);
+    // một số màn call là presented VC trong window chính -> quét cả 2.
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         if ([NSStringFromClass(w.class) containsString:@"ZaloCall"]) return YES;
+        if (ZXVCIsCall(w.rootViewController)) return YES;
     }
     return NO;
 }
@@ -398,26 +411,42 @@ static void ZXStopRecording(void)
 }
 
 // ---------------------------------------------------------------- floating record button
+// Cùng pattern ZXBubble: UIWindow nhỏ + gesture recognizer trên root.view.
 
 @interface ZXRecBtnHost : NSObject
-+ (void)onTap:(UIButton *)b;
-@end
-
-@implementation ZXRecBtnHost
-+ (void)onTap:(UIButton *)b
-{
-    gRecCmd = gRecording ? 2 : 1;
-}
++ (void)onTap:(UITapGestureRecognizer *)g;
++ (void)onPan:(UIPanGestureRecognizer *)g;
 @end
 
 static UIWindow *gRecWin;
-static UIButton *gRecBtn;
+static UIView *gRecCircle;
 static UIImageView *gRecIcon;
 static BOOL gRecUIVisible;
 static BOOL gRecUIState;
 static BOOL gRecUIStateValid;
-
 static CGRect ZXScreenBounds(void);
+
+@implementation ZXRecBtnHost
+
++ (void)onTap:(UITapGestureRecognizer *)g
+{
+    gRecCmd = gRecording ? 2 : 1;
+    gRecCmdTime = [NSDate date].timeIntervalSince1970;
+}
+
++ (void)onPan:(UIPanGestureRecognizer *)g
+{
+    if (!gRecWin) return;
+    CGPoint t = [g translationInView:gRecWin];
+    [g setTranslation:CGPointZero inView:gRecWin];
+    CGRect f = gRecWin.frame;
+    CGRect b = ZXScreenBounds();
+    f.origin.x = MAX(0, MIN(b.size.width - f.size.width, f.origin.x + t.x));
+    f.origin.y = MAX(0, MIN(b.size.height - f.size.height, f.origin.y + t.y));
+    gRecWin.frame = f;
+}
+
+@end
 
 static void ZXApplyRecUI(BOOL visible, BOOL rec)
 {
@@ -449,23 +478,33 @@ static void ZXApplyRecUI(BOOL visible, BOOL rec)
         root.view.backgroundColor = UIColor.clearColor;
         w.rootViewController = root;
 
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-        btn.frame = CGRectMake(0, 0, size, size);
-        btn.layer.cornerRadius = size / 2;
-        btn.clipsToBounds = YES;
-        btn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
-        btn.layer.borderWidth = 1.5;
-        btn.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
-        [btn addTarget:[ZXRecBtnHost class] action:@selector(onTap:) forControlEvents:UIControlEventTouchUpInside];
+        UIView *circle = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
+        circle.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
+        circle.layer.cornerRadius = size / 2;
+        circle.layer.borderWidth = 1.5;
+        circle.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        circle.layer.shadowColor = UIColor.blackColor.CGColor;
+        circle.layer.shadowOpacity = 0.3;
+        circle.layer.shadowRadius = 4;
+        circle.layer.shadowOffset = CGSizeMake(0, 2);
 
-        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(btn.bounds, 14, 14)];
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectInset(circle.bounds, 15, 15)];
         iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.tintColor = UIColor.whiteColor;
         iv.image = [UIImage systemImageNamed:@"mic.fill"];
-        [btn addSubview:iv];
+        iv.userInteractionEnabled = NO;
+        [circle addSubview:iv];
         gRecIcon = iv;
-        gRecBtn = btn;
-        [root.view addSubview:btn];
+        gRecCircle = circle;
+        [root.view addSubview:circle];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:[ZXRecBtnHost class] action:@selector(onTap:)];
+        [root.view addGestureRecognizer:tap];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:[ZXRecBtnHost class] action:@selector(onPan:)];
+        [root.view addGestureRecognizer:pan];
+
         gRecWin = w;
     }
     gRecWin.hidden = NO;
@@ -473,10 +512,10 @@ static void ZXApplyRecUI(BOOL visible, BOOL rec)
         gRecUIState = rec;
         gRecUIStateValid = YES;
         if (rec) {
-            gRecBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.1 blue:0.1 alpha:0.9];
+            gRecCircle.backgroundColor = [UIColor colorWithRed:0.85 green:0.1 blue:0.1 alpha:0.9];
             gRecIcon.image = [UIImage systemImageNamed:@"stop.fill"];
         } else {
-            gRecBtn.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
+            gRecCircle.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
             gRecIcon.image = [UIImage systemImageNamed:@"mic.fill"];
         }
     }
@@ -526,11 +565,10 @@ static void ZXWriterTick(void)
         if (active) gLastCallSeen = now;
 
         int cmd = gRecCmd;
-        if (cmd) {
-            gRecCmd = 0;
-            if (cmd == 1 && !gRecording && active) ZXStartRecording();
-            else if (cmd == 2 && gRecording) ZXStopRecording();
-        }
+        // không nuốt lệnh khi call UI flicker; hết hạn sau 5s
+        if (cmd && now - gRecCmdTime > 5) { gRecCmd = 0; cmd = 0; }
+        if (cmd == 1 && !gRecording && active) { gRecCmd = 0; ZXStartRecording(); }
+        else if (cmd == 2 && gRecording) { gRecCmd = 0; ZXStopRecording(); }
 
         if (!gRecording && active) {
             // chưa ghi: chỉ giữ pre-roll ~2s, không tự động ghi
