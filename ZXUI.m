@@ -279,6 +279,7 @@ static BOOL ZXGlassOn(void);
 static void ZXHookFloatingTabBar(void);
 static BOOL ZXFloatingTabBarOn(void);
 static void ZXNoteTabBarInteraction(UIView *bar); // resets the auto-collapse idle timer, if attached
+static void ZXInsertBelowTabButtons(UIView *bar, UIView *v);
 
 @interface ZXCardCell : UITableViewCell
 - (void)applyCardStyle;
