@@ -5,6 +5,7 @@
 #import "ZXLog.h"
 #import <AudioToolbox/AudioUnit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CallKit/CallKit.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
@@ -25,7 +26,7 @@
 struct ZXRebinding { const char *name; void *replacement; void **replaced; };
 
 // file scope: block add_image capture con trỏ này sau khi install() return
-static struct ZXRebinding gRebindings[1];
+static struct ZXRebinding gRebindings[2];
 static int gRebindingCount;
 
 static void ZXRebindSection(struct ZXRebinding rebindings[], int count,
@@ -145,13 +146,29 @@ typedef struct ZXTap {
     BOOL gotFormat;
 } ZXTap;
 
+// Post-render tap (port từ ZaloTool: AudioUnitAddRenderNotify trên mọi unit
+// sau AudioUnitInitialize) — bắt PCM loa/remote sau khi unit render xong.
+typedef struct ZXPostSlot {
+    AudioUnit unit;
+    double sampleRate;
+    UInt32 channels;
+    BOOL floatFmt;
+    BOOL gotFormat;
+} ZXPostSlot;
+
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
+                                   const AudioTimeStamp *ts, AudioBufferList *ioData);
+static OSStatus ZXHookedAudioUnitInitialize(AudioUnit unit);
+
 static NSMutableArray *gTaps;
 static pthread_mutex_t gTapsLock = PTHREAD_MUTEX_INITIALIZER;
 
-// PCM đệm chờ ghi (int16 mono), theo hướng
-static NSMutableData *gRemotePCM, *gLocalPCM;
-static double gRemoteRate = 48000, gLocalRate = 48000;
+// PCM đệm chờ ghi (int16 mono), theo hướng. Remote có 2 nguồn: post-render
+// notify (loa, ưu tiên) và SetProperty tap (fallback khi post-render câm).
+static NSMutableData *gRemotePCM, *gLocalPCM, *gRemoteTapPCM;
+static double gRemoteRate = 48000, gLocalRate = 48000, gRemoteTapRate = 48000;
 static volatile BOOL gTapEnabled; // cache config cho RT thread
+static volatile BOOL gCallActive; // có call UI đang hiện (cho pre-roll)
 static pthread_mutex_t gPCMLock = PTHREAD_MUTEX_INITIALIZER;
 static const NSUInteger kMaxPCMSamples = 48000 * 60 * 20; // ~20 phút mỗi chiều
 
@@ -178,6 +195,60 @@ static BOOL ZXConfigEnabled(void)
     return [ZXConfig boolForKey:ZXK_CALL_RECORD];
 }
 
+// ---- CallKit call detection --------------------------------------------------
+// Zalo báo cuộc gọi qua CallKit (CXProvider — ZaloTool hook reportNewIncomingCall
+// là bằng chứng) nên CXCallObserver bắt được mọi call, kể cả khi class-name
+// sniff trật. Observer phải tạo trên main thread -> lazy qua dispatch ở install.
+
+@interface ZXCallKitObserver : NSObject <CXCallObserverDelegate> {
+    CXCallObserver *_observer;
+    NSMutableSet<CXCall *> *_calls;
+    volatile BOOL _active; // đọc từ thread khác main -> không đọc _calls.count
+}
++ (instancetype)shared;
+- (BOOL)hasActiveCall;
+@end
+
+static ZXCallKitObserver *gKitObs;
+
+@implementation ZXCallKitObserver
+
++ (instancetype)shared
+{
+    static ZXCallKitObserver *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = [ZXCallKitObserver new];
+        gKitObs = s;
+    });
+    return s;
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _calls = [NSMutableSet new];
+        _observer = [[CXCallObserver alloc] init];
+        [_observer setDelegate:self queue:dispatch_get_main_queue()];
+    }
+    return self;
+}
+
+- (void)callObserver:(CXCallObserver *)observer callChanged:(CXCall *)call
+{
+    if (call.hasEnded) [_calls removeObject:call];
+    else [_calls addObject:call];
+    _active = _calls.count > 0;
+    ZXLog(@"callrec: CXCall end=%d conn=%d out=%d -> %lu active",
+          call.hasEnded, call.hasConnected, call.isOutgoing,
+          (unsigned long)_calls.count);
+}
+
+- (BOOL)hasActiveCall { return _active; }
+
+@end
+
 static BOOL ZXVCIsCall(UIViewController *vc)
 {
     if (!vc) return NO;
@@ -195,10 +266,13 @@ static BOOL ZXVCIsCall(UIViewController *vc)
 
 static BOOL ZXCallUIActive(void)
 {
-    // ZaloCallWindow là UIWindow riêng tồn tại suốt cuộc gọi (kể cả khi thu nhỏ);
-    // một số màn call là presented VC trong window chính -> quét cả 2.
-    // Nới detect: chấp nhận mọi window có "call" trong tên class — nếu Zalo đổi
-    // tên (CallWindow, ZCCallWindow...) nút ghi âm vẫn hiện.
+    // Nguồn 1: CallKit — Zalo report call qua CXProvider nên CXCallObserver
+    // bắt được kể cả khi UI class đổi tên.
+    ZXCallKitObserver *kit = gKitObs;
+    if (kit && kit.hasActiveCall) return YES;
+    // Nguồn 2 (fallback): ZaloCallWindow là UIWindow riêng tồn tại suốt cuộc gọi
+    // (kể cả khi thu nhỏ); một số màn call là presented VC trong window chính.
+    // Nới detect: chấp nhận mọi window có "call" trong tên class.
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         NSString *wlc = NSStringFromClass(w.class).lowercaseString;
         if ([wlc containsString:@"call"] && ![wlc containsString:@"recall"] &&
@@ -230,51 +304,52 @@ static void ZXEnsureFormat(ZXTap *t)
         t->sampleRate = 48000; t->channels = 1; t->floatFmt = YES;
     }
     t->gotFormat = YES;
-    if (t->isRemote) gRemoteRate = t->sampleRate; else gLocalRate = t->sampleRate;
+    // remote tap giờ chỉ là fallback -> rate riêng, không đè rate post-render
+    if (t->isRemote) gRemoteTapRate = t->sampleRate; else gLocalRate = t->sampleRate;
 }
 
-// convert buffer đầu tiên (kênh 0) -> int16 mono rồi append
-static void ZXAppendPCM(ZXTap *t, AudioBufferList *ioData, UInt32 frames)
+// convert buffer đầu tiên (kênh 0) -> int16 mono rồi append vào dst
+static void ZXAppendRaw(const void *data, NSUInteger byteSize, UInt32 frames,
+                        UInt32 channels, BOOL floatFmt, NSMutableData *dst)
 {
-    AudioBuffer *buf = &ioData->mBuffers[0];
-    if (!buf->mData || buf->mDataByteSize == 0 || frames == 0) return;
-    NSUInteger bytesPerSample = t->floatFmt ? sizeof(float) : sizeof(int16_t);
-    NSUInteger maxFrames = buf->mDataByteSize / bytesPerSample / MAX(1, t->channels);
+    if (!data || byteSize == 0 || frames == 0) return;
+    NSUInteger bytesPerSample = floatFmt ? sizeof(float) : sizeof(int16_t);
+    NSUInteger maxFrames = byteSize / bytesPerSample / MAX(1, channels);
     if (frames > maxFrames) frames = (UInt32)maxFrames;
     if (frames == 0) return;
 
     int16_t stackBuf[4096];
     int16_t *out = frames <= 4096 ? stackBuf : malloc(frames * sizeof(int16_t));
-    if (t->floatFmt) {
-        const float *f = (const float *)buf->mData;
-        if (t->channels > 1) {
-            // non-interleaved: buffer chỉ chứa 1 kênh -> lấy trực tiếp
-            for (UInt32 i = 0; i < frames; i++) {
-                float v = f[i]; if (v > 1) v = 1; if (v < -1) v = -1;
-                out[i] = (int16_t)(v * 32767.0f);
-            }
-        } else {
-            for (UInt32 i = 0; i < frames; i++) {
-                float v = f[i]; if (v > 1) v = 1; if (v < -1) v = -1;
-                out[i] = (int16_t)(v * 32767.0f);
-            }
+    if (floatFmt) {
+        const float *f = (const float *)data;
+        // non-interleaved: buffer chỉ chứa 1 kênh -> lấy trực tiếp
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = f[i]; if (v > 1) v = 1; if (v < -1) v = -1;
+            out[i] = (int16_t)(v * 32767.0f);
         }
     } else {
-        const int16_t *s = (const int16_t *)buf->mData;
-        if (t->channels > 1) {
-            for (UInt32 i = 0; i < frames; i++) out[i] = s[i * t->channels]; // interleaved kênh 0
+        const int16_t *s = (const int16_t *)data;
+        if (channels > 1) {
+            for (UInt32 i = 0; i < frames; i++) out[i] = s[i * channels]; // interleaved kênh 0
         } else {
             memcpy(out, s, frames * sizeof(int16_t));
         }
     }
 
-    NSMutableData *dst = t->isRemote ? gRemotePCM : gLocalPCM;
     pthread_mutex_lock(&gPCMLock);
     if (dst.length / 2 + frames < kMaxPCMSamples) {
         [dst appendBytes:out length:frames * sizeof(int16_t)];
     }
     pthread_mutex_unlock(&gPCMLock);
     if (out != stackBuf) free(out);
+}
+
+static void ZXAppendPCM(ZXTap *t, AudioBufferList *ioData, UInt32 frames)
+{
+    AudioBuffer *buf = &ioData->mBuffers[0];
+    if (!buf->mData || buf->mDataByteSize == 0 || frames == 0) return;
+    NSMutableData *dst = t->isRemote ? gRemoteTapPCM : gLocalPCM;
+    ZXAppendRaw(buf->mData, buf->mDataByteSize, frames, t->channels, t->floatFmt, dst);
 }
 
 static OSStatus ZXTapRender(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
@@ -338,6 +413,67 @@ static OSStatus ZXHookedAudioUnitSetProperty(AudioUnit unit, AudioUnitScope scop
     return orig_AudioUnitSetProperty(unit, scope, element, propID, inData, inDataSize);
 }
 
+// ---- post-render tap (port từ ZaloTool/BVN) ---------------------------------
+// Mọi AudioUnit sau khi Initialize đều được gắn AudioUnitAddRenderNotify ->
+// callback chạy SAU mỗi lần unit render, ioData là buffer vừa xuất ra (loa).
+// Đây là nguồn remote chính; SetProperty tap chỉ còn làm fallback.
+
+static void ZXPostEnsureFormat(ZXPostSlot *t)
+{
+    if (t->gotFormat) return;
+    AudioStreamBasicDescription fmt;
+    UInt32 sz = sizeof(fmt);
+    // RemoteIO: output bus thường là element 1; thử 1 rồi fallback 0.
+    OSStatus st = AudioUnitGetProperty(t->unit, kAudioUnitProperty_StreamFormat,
+                                     kAudioUnitScope_Output, 1, &fmt, &sz);
+    if (st != noErr || fmt.mSampleRate <= 0) {
+        sz = sizeof(fmt);
+        st = AudioUnitGetProperty(t->unit, kAudioUnitProperty_StreamFormat,
+                                kAudioUnitScope_Output, 0, &fmt, &sz);
+    }
+    if (st == noErr && fmt.mSampleRate > 0 && fmt.mChannelsPerFrame > 0) {
+        t->sampleRate = fmt.mSampleRate;
+        t->channels = fmt.mChannelsPerFrame;
+        t->floatFmt = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    } else {
+        t->sampleRate = 48000; t->channels = 1; t->floatFmt = YES;
+    }
+    t->gotFormat = YES;
+    gRemoteRate = t->sampleRate;
+}
+
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
+                                   const AudioTimeStamp *ts, AudioBufferList *ioData)
+{
+    ZXPostSlot *t = (ZXPostSlot *)inRefCon;
+    // chỉ gom PCM khi đang trong/cuộc gọi sắp ghi — tránh lock mutex trên mọi
+    // AudioUnit của process (nhạc, thông báo...) khi không cần
+    if (!t || !gTapEnabled || (!gCallActive && !gRecording) ||
+        !ioData || ioData->mNumberBuffers == 0 || frames == 0)
+        return noErr;
+    @try {
+        ZXPostEnsureFormat(t);
+        ZXAppendRaw(ioData->mBuffers[0].mData, ioData->mBuffers[0].mDataByteSize,
+                    frames, t->channels, t->floatFmt, gRemotePCM);
+    } @catch (NSException *e) {}
+    return noErr;
+}
+
+static OSStatus (*orig_AudioUnitInitialize)(AudioUnit);
+
+static OSStatus ZXHookedAudioUnitInitialize(AudioUnit unit)
+{
+    OSStatus st = orig_AudioUnitInitialize(unit);
+    if (st == noErr && unit != NULL) {
+        ZXPostSlot *slot = calloc(1, sizeof(ZXPostSlot));
+        slot->unit = unit;
+        slot->sampleRate = 48000; slot->channels = 1; slot->floatFmt = YES;
+        // notify slot sống suốt process cùng unit — không free
+        AudioUnitAddRenderNotify(unit, ZXPostRenderNotify, slot);
+    }
+    return st;
+}
+
 // ---------------------------------------------------------------- WAV writer
 
 static void ZXWriteWAVHeader(uint64_t dataBytes, uint32_t rate)
@@ -395,15 +531,20 @@ static void ZXStartRecording(void)
 static void ZXFlushAudio(void)
 {
     if (!gRecording) return;
-    NSData *remote, *local;
+    NSMutableData *remoteBuf, *local;
+    double remoteRate;
     pthread_mutex_lock(&gPCMLock);
-    remote = [gRemotePCM copy]; [gRemotePCM setLength:0];
-    local = [gLocalPCM copy]; [gLocalPCM setLength:0];
+    // remote ưu tiên post-render (loa); câm thì fallback SetProperty tap
+    BOOL post = gRemotePCM.length > 0;
+    remoteBuf = [(post ? gRemotePCM : gRemoteTapPCM) copy];
+    local = [gLocalPCM copy];
+    [gRemotePCM setLength:0]; [gRemoteTapPCM setLength:0]; [gLocalPCM setLength:0];
     pthread_mutex_unlock(&gPCMLock);
-    if (remote.length == 0 && local.length == 0) return;
+    if (remoteBuf.length == 0 && local.length == 0) return;
+    remoteRate = post ? gRemoteRate : gRemoteTapRate;
 
-    double rate = gRemoteRate > 0 ? gRemoteRate : 48000;
-    NSData *r = ZXResample(remote, gRemoteRate, rate);
+    double rate = remoteRate > 0 ? remoteRate : 48000;
+    NSData *r = ZXResample(remoteBuf, remoteRate, rate);
     NSData *l = ZXResample(local, gLocalRate, rate);
     const int16_t *rp = (const int16_t *)r.bytes;
     const int16_t *lp = (const int16_t *)l.bytes;
@@ -581,6 +722,7 @@ static void ZXWriterTick(void)
             return;
         }
         BOOL active = ZXCallUIActive();
+        gCallActive = active;
         NSTimeInterval now = [NSDate date].timeIntervalSince1970;
         if (active) gLastCallSeen = now;
 
@@ -595,12 +737,13 @@ static void ZXWriterTick(void)
             pthread_mutex_lock(&gPCMLock);
             NSUInteger cap = (NSUInteger)(gRemoteRate * 2 * 2);
             ZXCapPCM(gRemotePCM, cap);
+            ZXCapPCM(gRemoteTapPCM, cap);
             ZXCapPCM(gLocalPCM, cap);
             pthread_mutex_unlock(&gPCMLock);
         } else if (!gRecording && !active) {
             // không có call UI (vd ghi tin thoại) -> vứt PCM cũ, tránh ghi nhầm
             pthread_mutex_lock(&gPCMLock);
-            [gRemotePCM setLength:0]; [gLocalPCM setLength:0];
+            [gRemotePCM setLength:0]; [gRemoteTapPCM setLength:0]; [gLocalPCM setLength:0];
             pthread_mutex_unlock(&gPCMLock);
         }
         if (gRecording) {
@@ -619,14 +762,21 @@ static void ZXWriterTick(void)
 {
     gRemotePCM = [NSMutableData data];
     gLocalPCM = [NSMutableData data];
+    gRemoteTapPCM = [NSMutableData data];
     gTaps = [NSMutableArray new];
 
     gRebindings[0] = (struct ZXRebinding){ "AudioUnitSetProperty",
                                          (void *)ZXHookedAudioUnitSetProperty,
                                          (void **)&orig_AudioUnitSetProperty };
-    gRebindingCount = 1;
+    gRebindings[1] = (struct ZXRebinding){ "AudioUnitInitialize",
+                                         (void *)ZXHookedAudioUnitInitialize,
+                                         (void **)&orig_AudioUnitInitialize };
+    gRebindingCount = 2;
     ZXRebindAll();
     ZXLog(@"callrec: installed (dir=%@)", ZXRecordingsDir());
+
+    // CallKit observer phải tạo trên main thread
+    dispatch_async(dispatch_get_main_queue(), ^{ [ZXCallKitObserver shared]; });
 
     gWriterTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));

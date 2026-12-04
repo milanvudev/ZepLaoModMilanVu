@@ -10,7 +10,7 @@ TWEAK_NAME = ZaloXposediOS
 
 ZaloXposediOS_FILES = Tweak.m ZXConfig.m ZXLog.m ZXHookEngine.m ZXAntiRecall.m ZXNetwork.m ZXScanner.m ZXUI.m ZXRecallMarker.m ZXBubble.m ZXBubbleIcon.m ZXCallRecorder.m
 ZaloXposediOS_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-ZaloXposediOS_FRAMEWORKS = UIKit Foundation AudioToolbox AVFoundation
+ZaloXposediOS_FRAMEWORKS = UIKit Foundation AudioToolbox AVFoundation CallKit
 # rust/zxpcm -> libzxpcm.a (cargo build --release --target aarch64-apple-ios)
 ZaloXposediOS_LDFLAGS = -L$(CURDIR)/rust/target/aarch64-apple-ios/release -lzxpcm
 
