@@ -156,8 +156,10 @@ typedef struct ZXPostSlot {
     BOOL gotFormat;
 } ZXPostSlot;
 
-static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
-                                   const AudioTimeStamp *ts, AudioBufferList *ioData);
+// SDK khai báo AddRenderNotify nhận AURenderCallback (kèm ioActionFlags)
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
+                                   const AudioTimeStamp *ts, UInt32 bus,
+                                   UInt32 frames, AudioBufferList *ioData);
 static OSStatus ZXHookedAudioUnitInitialize(AudioUnit unit);
 
 static NSMutableArray *gTaps;
@@ -442,8 +444,9 @@ static void ZXPostEnsureFormat(ZXPostSlot *t)
     gRemoteRate = t->sampleRate;
 }
 
-static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
-                                   const AudioTimeStamp *ts, AudioBufferList *ioData)
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
+                                   const AudioTimeStamp *ts, UInt32 bus,
+                                   UInt32 frames, AudioBufferList *ioData)
 {
     ZXPostSlot *t = (ZXPostSlot *)inRefCon;
     // chỉ gom PCM khi đang trong/cuộc gọi sắp ghi — tránh lock mutex trên mọi
