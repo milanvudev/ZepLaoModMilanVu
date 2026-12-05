@@ -18,14 +18,33 @@ jobs:
       # chỉ build rootless (rootful/roothide không cần nữa)
       - name: Build rootless
         run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+      - name: Stage release files (deb + 3105 patch zip + raw dylib)
+        run: |
+          set -e
+          VER=$(grep -i '^Version:' control | awk '{print $2}')
+          DEB=$(ls packages/*.deb | head -1)
+          mkdir -p release/extract release/payload
+          cp "$DEB" release/
+          cd release/extract
+          ar x "../../$DEB"
+          tar -xf data.tar.*
+          cp var/jb/Library/MobileSubstrate/DynamicLibraries/ZaloXposediOS.dylib \
+             var/jb/Library/MobileSubstrate/DynamicLibraries/ZaloXposediOS.plist \
+             ../payload/
+          cd ../payload
+          zip -q "../ZepLaoMod-$VER-3105patch.zip" ZaloXposediOS.dylib ZaloXposediOS.plist
+          cp ZaloXposediOS.dylib "../ZaloXposediOS-$VER.dylib"
+          cd ..
+          ls -la
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER=$(grep -i '^Version:' control | awk '{print $2}')
-          DEB=$(ls packages/*.deb | head -1)
-          gh release create "v$VER" "$DEB" \
+          gh release create "v$VER" release/* \
             --title "ZepLaoMod $VER" \
-            --notes "ZepLaoModMilanVu $VER (rootless)" \
+            --notes "ZepLaoModMilanVu $VER (rootless). Assets: .deb for Sileo, -3105patch.zip + .dylib for 3105 injection." \
             --target "$GITHUB_SHA" || \
-          gh release upload "v$VER" "$DEB" --clobber
+          for f in release/*; do
+            gh release upload "v$VER" "$f" --clobber
+          done
