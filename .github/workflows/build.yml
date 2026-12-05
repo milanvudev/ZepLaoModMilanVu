@@ -3,12 +3,11 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-15
-    strategy:
-      matrix:
-        scheme: [ rootful, rootless, roothide ]
     steps:
       - uses: actions/checkout@v4
       - name: Build Rust DSP lib
@@ -16,15 +15,17 @@ jobs:
           rustup target add aarch64-apple-ios
           cargo build --release --target aarch64-apple-ios --manifest-path rust/Cargo.toml
       - uses: Randomblock1/theos-action@v1
-      - name: Build rootful
-        if: matrix.scheme == 'rootful'
-        run: make package FINALPACKAGE=1
-      # theos has no 'roothide' package scheme; roothide uses the same /var/jb
-      # prefix as rootless, so the roothide artifact is the rootless build.
-      - name: Build rootless / roothide
-        if: matrix.scheme == 'rootless' || matrix.scheme == 'roothide'
+      # chỉ build rootless (rootful/roothide không cần nữa)
+      - name: Build rootless
         run: make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ZepLaoModMilanVu-${{ matrix.scheme }}
-          path: packages/*.deb
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep -i '^Version:' control | awk '{print $2}')
+          DEB=$(ls packages/*.deb | head -1)
+          gh release create "v$VER" "$DEB" \
+            --title "ZepLaoMod $VER" \
+            --notes "ZepLaoModMilanVu $VER (rootless)" \
+            --verify-tag || \
+          gh release upload "v$VER" "$DEB" --clobber
