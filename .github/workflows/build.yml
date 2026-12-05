@@ -27,5 +27,5 @@ jobs:
           gh release create "v$VER" "$DEB" \
             --title "ZepLaoMod $VER" \
             --notes "ZepLaoModMilanVu $VER (rootless)" \
-            --verify-tag || \
+            --target "$GITHUB_SHA" || \
           gh release upload "v$VER" "$DEB" --clobber
