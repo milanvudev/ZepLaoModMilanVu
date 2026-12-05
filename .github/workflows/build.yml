@@ -35,6 +35,11 @@ jobs:
           zip -q "../ZepLaoMod-$VER-3105patch.zip" ZaloXposediOS.dylib ZaloXposediOS.plist
           cp ZaloXposediOS.dylib "../ZaloXposediOS-$VER.dylib"
           cd ..
+          # build file patch .3105 cho app 3105 (magic + binary plist + AES-GCM,
+          # port từ PatchPackageCodec.swift của YangJiiii/3105). cwd = release/
+          swift ../tools/make3105.swift \
+            payload/ZaloXposediOS.dylib payload/ZaloXposediOS.plist \
+            "ZepLaoMod-$VER.3105"
           ls -la
       - name: Publish GitHub Release
         env:
