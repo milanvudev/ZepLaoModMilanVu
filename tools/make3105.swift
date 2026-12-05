@@ -36,12 +36,12 @@ struct PatchProject: Codable {
     var rules: [PatchRule]
 }
 
-private struct Payload: Codable {
+struct Payload: Codable {
     let project: PatchProject
     let replacementDigests: [String: Data]
 }
 
-private struct Envelope: Codable {
+struct Envelope: Codable {
     let schemaVersion: Int
     let keyAADVersion: Int?
     let packageID: UUID
