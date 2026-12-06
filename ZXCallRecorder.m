@@ -156,10 +156,10 @@ typedef struct ZXPostSlot {
     BOOL gotFormat;
 } ZXPostSlot;
 
-// SDK khai báo AddRenderNotify nhận AURenderCallback (kèm ioActionFlags)
-static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
-                                   const AudioTimeStamp *ts, UInt32 bus,
-                                   UInt32 frames, AudioBufferList *ioData);
+// AudioUnitAddRenderNotify runtime gọi theo AURenderNotify (5 tham số) dù
+// header SDK khai báo AURenderCallback — sai signature = đọc con trỏ rác -> crash.
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
+                                   const AudioTimeStamp *ts, AudioBufferList *ioData);
 static OSStatus ZXHookedAudioUnitInitialize(AudioUnit unit);
 
 static NSMutableArray *gTaps;
@@ -268,6 +268,12 @@ static BOOL ZXVCIsCall(UIViewController *vc)
 
 static BOOL ZXCallUIActive(void)
 {
+    // được gọi từ writer queue — UIKit chỉ được đụng trên main thread
+    if (![NSThread isMainThread]) {
+        __block BOOL r = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{ r = ZXCallUIActive(); });
+        return r;
+    }
     // Nguồn 1: CallKit — Zalo report call qua CXProvider nên CXCallObserver
     // bắt được kể cả khi UI class đổi tên.
     ZXCallKitObserver *kit = gKitObs;
@@ -444,9 +450,8 @@ static void ZXPostEnsureFormat(ZXPostSlot *t)
     gRemoteRate = t->sampleRate;
 }
 
-static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags,
-                                   const AudioTimeStamp *ts, UInt32 bus,
-                                   UInt32 frames, AudioBufferList *ioData)
+static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnit unit, UInt32 frames,
+                                   const AudioTimeStamp *ts, AudioBufferList *ioData)
 {
     ZXPostSlot *t = (ZXPostSlot *)inRefCon;
     // chỉ gom PCM khi đang trong/cuộc gọi sắp ghi — tránh lock mutex trên mọi
@@ -462,17 +467,35 @@ static OSStatus ZXPostRenderNotify(void *inRefCon, AudioUnitRenderActionFlags *i
     return noErr;
 }
 
+// AudioUnitInitialize có thể bị gọi lặp trên cùng unit -> dedupe, tránh
+// notify trùng (PCM ghi 2 lần) và slot leak.
+static NSMutableSet<NSValue *> *gNotifiedUnits;
+
+static BOOL ZXPostClaimUnit(AudioUnit unit)
+{
+    NSValue *key = [NSValue valueWithPointer:(void *)unit];
+    pthread_mutex_lock(&gTapsLock);
+    BOOL isNew = ![gNotifiedUnits containsObject:key];
+    if (isNew) {
+        if (gNotifiedUnits.count < 512) [gNotifiedUnits addObject:key];
+        else isNew = NO; // đầy -> bỏ qua unit mới, fallback tap vẫn còn
+    }
+    pthread_mutex_unlock(&gTapsLock);
+    return isNew;
+}
+
 static OSStatus (*orig_AudioUnitInitialize)(AudioUnit);
 
 static OSStatus ZXHookedAudioUnitInitialize(AudioUnit unit)
 {
     OSStatus st = orig_AudioUnitInitialize(unit);
-    if (st == noErr && unit != NULL) {
+    if (st == noErr && unit != NULL && ZXPostClaimUnit(unit)) {
         ZXPostSlot *slot = calloc(1, sizeof(ZXPostSlot));
         slot->unit = unit;
         slot->sampleRate = 48000; slot->channels = 1; slot->floatFmt = YES;
         // notify slot sống suốt process cùng unit — không free
-        AudioUnitAddRenderNotify(unit, ZXPostRenderNotify, slot);
+        if (AudioUnitAddRenderNotify(unit, (AURenderCallback)ZXPostRenderNotify, slot) != noErr)
+            free(slot);
     }
     return st;
 }
@@ -767,6 +790,7 @@ static void ZXWriterTick(void)
     gLocalPCM = [NSMutableData data];
     gRemoteTapPCM = [NSMutableData data];
     gTaps = [NSMutableArray new];
+    gNotifiedUnits = [NSMutableSet new];
 
     gRebindings[0] = (struct ZXRebinding){ "AudioUnitSetProperty",
                                          (void *)ZXHookedAudioUnitSetProperty,
